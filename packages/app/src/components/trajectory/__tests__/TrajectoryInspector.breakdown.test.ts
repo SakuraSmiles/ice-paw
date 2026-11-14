@@ -19,7 +19,7 @@ function ev(kind: SessionEvent["kind"], payload: unknown): SessionEvent {
     message_id: null,
     payload: payload as never,
     created_at: `2026-09-10T10:00:${String(seq % 60).padStart(2, "0")}Z`,
-  };
+  } as SessionEvent;
 }
 
 function headerWith(breakdown: ContextBreakdownPayload | null): TurnHeaderRow {

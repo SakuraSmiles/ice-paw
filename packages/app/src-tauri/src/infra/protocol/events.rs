@@ -95,6 +95,14 @@ pub struct ChatErrorPayload {
     pub message: String,
 }
 
+/// `chat:config-blocked`：已保存的消息未能开始新回合；不属于生成中的错误终态。
+#[derive(Clone, Serialize)]
+pub struct ChatConfigBlockedPayload {
+    pub conversation_id: String,
+    pub agent_id: String,
+    pub message: String,
+}
+
 /// `chat:round-state` 事件 payload — W2.4 可观测性
 #[derive(Clone, Serialize, Debug)]
 pub struct ChatRoundStatePayload {
@@ -292,6 +300,9 @@ pub struct ToolAuthPath {
     /// 工具参数中的路径字段名（source / destination / path / dir 等）。
     pub key: String,
     pub path: String,
+    /// 目录链接等导致的真实落点；与原路径相同时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
     /// 是否尚未被工作区、白名单或会话授权覆盖。
     pub requires_approval: bool,
 }
@@ -617,6 +628,7 @@ mod tests {
             paths: vec![ToolAuthPath {
                 key: "path".into(),
                 path: "/etc/passwd".into(),
+                resolved_path: None,
                 requires_approval: true,
             }],
             directory_path: Some("/etc".into()),

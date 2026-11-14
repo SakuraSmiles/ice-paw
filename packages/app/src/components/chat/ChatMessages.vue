@@ -13,9 +13,12 @@
 <script setup lang="ts">
 import { watch, nextTick, ref, computed, onActivated, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
-import { ArrowLeftRight, AtSign, ChevronDown, ChevronRight, CornerUpRight, Shield } from "@lucide/vue";
+import { ArrowLeftRight, AtSign, ChevronDown, ChevronRight, CornerUpRight } from "@lucide/vue";
 import { useChatStore } from "../../stores/chat";
 import { useAgentStore } from "../../stores/agent";
+import { bridge } from "../../api/bridge";
+import { msgOf, stripInvokePrefix } from "../../utils/errors";
+import { PROJECT_COLLABORATION_LABEL } from "../../utils/projectCollaboration";
 import { useChannel, loadChannelNotices, type ElectionCard } from "../../composables/useChannel";
 import { formatTime, formatDateLabel, parseDbTime } from "../../utils/time";
 import MarkdownRenderer from "./MarkdownRenderer.vue";
@@ -79,6 +82,37 @@ const CONFIG_FIXABLE_ERROR_KINDS = new Set([
 const errorActionable = computed(() =>
   chat.lastErrorKind ? CONFIG_FIXABLE_ERROR_KINDS.has(chat.lastErrorKind) : false,
 );
+const configLoadFailed = computed(() => chat.lastErrorKind === "agent.config");
+const openingConfig = ref(false);
+const configOpenError = ref("");
+const configErrorAgentId = computed(() => chat.lastErrorAgentId ?? chat.activeConversation?.agent_id);
+const configYamlPath = computed(() => {
+  const current = agent.getById(configErrorAgentId.value ?? "");
+  if (current?.config_issue?.path) return current.config_issue.path;
+  const dir = current?.config_dir?.trim();
+  return dir ? `${dir.replace(/\\/g, "/").replace(/\/+$/, "")}/agent.yaml` : null;
+});
+watch([() => chat.activeConvId, configErrorAgentId], () => { configOpenError.value = ""; });
+async function fixErrorConfig() {
+  if (!configLoadFailed.value || !configYamlPath.value) {
+    void router.push("/settings/agents");
+    return;
+  }
+  if (openingConfig.value) return;
+  const cid = chat.activeConvId;
+  const agentId = configErrorAgentId.value;
+  openingConfig.value = true;
+  configOpenError.value = "";
+  try {
+    await bridge.appInfo.openPath(configYamlPath.value);
+  } catch (error) {
+    if (cid === chat.activeConvId && agentId === configErrorAgentId.value) {
+      configOpenError.value = `打开 agent.yaml 失败：${stripInvokePrefix(msgOf(error))}。请检查文件与默认编辑器后重试。`;
+    }
+  } finally {
+    openingConfig.value = false;
+  }
+}
 
 // 生成中气泡 footer 的动态阶段（0.9 阶段提示）：纯函数 phaseOf 把流式状态映射为
 // 阶段文案（调用工具中/等待结果/回答中/思考中/压缩中/准备中），替换静态「正在生成…」。
@@ -108,6 +142,7 @@ const activePhaseLabel = computed(() => {
     // 等待用户相位不带进度（用户不该被催）；退避同理（倒计时已在文案里）
     const waiting = p.phase === "awaiting_approval" || p.phase === "awaiting_choice";
     if (waiting) return phaseLabel(p);
+    if (chat.routerActive) return "协作任务进行中";
     const prog = phaseProgress.value;
     if (prog) return phaseLabel(p, { round: prog.round ?? undefined, elapsedLabel: prog.elapsedLabel });
     return phaseLabel(p);
@@ -378,7 +413,7 @@ async function copyContent(content: string, id?: string) {
 /** 错误横幅「重试」：以同内容重发上一条失败发送（store.lastFailedSend 为据）。*/
 function retryLastSend() {
   const last = chat.lastFailedSend;
-  if (!last || chat.sending) return;
+  if (!last || chat.sending || isRouterAudit.value) return;
   void chat.sendMessage(last.content, last.blocks.length > 0 ? last.blocks : undefined);
 }
 
@@ -443,6 +478,18 @@ function taskReportOf(msg: Message): IncomingInfo | null {
   const inc = incomingMsgOf(msg);
   if (!inc) return null;
   return isTaskReport(inc, chat.activeConvId, chat.conversations) ? inc : null;
+}
+
+/** Router 汇报的继续入口只准备引用；真正恢复任务仍由用户显式发送。 */
+function canContinueTaskReport(msg: Message): boolean {
+  const channel = chat.activeConversation;
+  // Router 可能刚由后端创建，还不在 Agent 缓存；名字来自事件发送者快照。
+  const sender = agent.getById(msg.sender_agent_id ?? "");
+  const isRouter = sender ? sender.agent_kind === "router" : msg.sender_agent_name === "Router";
+  return channel?.kind === "channel"
+    && msg.role === "assistant" && Boolean(msg.incoming_source)
+    && isRouter
+    && taskReportOf(msg) !== null;
 }
 
 /** 汇报卡头像取数：来源子会话行 → 执行 agent id */
@@ -671,13 +718,23 @@ const runningDelegationChildId = computed(() => {
  *  start_delegate（批 P2-1b）：tool_result 是**受理回执**不是任务结果——卡状态
  *  不得因回执到达判完成，改由子会话在途桶驱动（streaming=running；回执已有
  *  child id 且不在桶=真完成）。finishReason/rounds 不显示（终态详情进子会话）。 */
+interface DelegationCardData {
+  cardKind: "delegate" | "worker" | "async" | "router";
+  agentName: string; agentId: string | null; task: string; status: "running" | "done" | "error" | "accepted";
+  childConvId: string | null; finishReason: string | null; rounds: number | null; hasError?: boolean;
+  channelConvId?: string; taskRef?: string; note?: string;
+}
+
+function routerReceiptCard(result: ReturnType<typeof parseDelegateResult>, task: string): DelegationCardData | null {
+  if (!result?.channelConvId) return null;
+  return { cardKind: "router", agentName: "Router", agentId: null, task, status: "accepted",
+    childConvId: null, finishReason: null, rounds: null, hasError: false,
+    channelConvId: result.channelConvId, taskRef: result.taskRef, note: result.note };
+}
+
 function delegateCardFor(
   tu: { id: string; name: string; input: string },
-): {
-  cardKind: "delegate" | "worker" | "async";
-  agentName: string; agentId: string | null; task: string; status: "running" | "done" | "error";
-  childConvId: string | null; finishReason: string | null; rounds: number | null; hasError: boolean;
-} | null {
+): DelegationCardData | null {
   if (tu.name !== "delegate_to_agent" && tu.name !== "spawn_worker" && tu.name !== "start_delegate") return null;
   const isWorker = tu.name === "spawn_worker";
   const isAsync = tu.name === "start_delegate";
@@ -685,6 +742,9 @@ function delegateCardFor(
   const wInput = isWorker ? parseSpawnWorkerInput(tu.input) : null;
   const tr = findToolResult(tu.id);
   const dr = tr && !tr.isError ? parseDelegateResult(tr.content) : null;
+  const receipt = isAsync ? routerReceiptCard(dr, input?.task ?? "") : null;
+  if (receipt) return receipt;
+  const routing = isAsync && input !== null && !input.agentId;
   const wr = tr && !tr.isError ? parseSpawnWorkerResult(tr.content) : null;
   // 异步受理回执字段（status=accepted + child_conversation_id + agent_name）与
   // delegate 字段族同名兼容——parseDelegateResult 直接命中
@@ -704,14 +764,14 @@ function delegateCardFor(
       ? (chat.delegationChildByToolUse.get(tu.id) ?? runningDelegationChildId.value)
       : null);
   return {
-    cardKind: isWorker ? "worker" : (isAsync ? "async" : "delegate"),
+    cardKind: routing ? "router" : isWorker ? "worker" : (isAsync ? "async" : "delegate"),
     agentName: isWorker
       ? (wr?.workerName ?? wInput?.purpose ?? "正在创建…")
       : (dr?.agentName ?? input?.agentId ?? "…"),
     agentId: isWorker ? null : (input?.agentId ?? null),
     task: isWorker ? (wInput?.task ?? wInput?.purpose ?? "") : (input?.task ?? ""),
     status,
-    childConvId,
+    childConvId: routing ? null : childConvId,
     finishReason: isAsync ? null : ((isWorker ? wr?.finishReason : dr?.finishReason) ?? null),
     rounds: isAsync ? null : ((isWorker ? wr?.rounds : dr?.rounds) ?? null),
     hasError: tr?.isError ?? false,
@@ -725,17 +785,16 @@ function delegateCardFor(
 function delegateStreamCard(call: {
   id: string; name: string; arguments: string; ended: boolean;
   result?: { content: string; isError: boolean } | null;
-}): {
-  cardKind: "delegate" | "worker" | "async";
-  agentName: string; agentId: string | null; task: string; status: "running" | "done" | "error";
-  childConvId: string | null; finishReason: string | null; rounds: number | null;
-} | null {
+}): DelegationCardData | null {
   if (call.name !== "delegate_to_agent" && call.name !== "spawn_worker" && call.name !== "start_delegate") return null;
   const isWorker = call.name === "spawn_worker";
   const isAsync = call.name === "start_delegate";
   const input = isWorker ? null : parseDelegateInput(call.arguments || "{}");
   const wInput = isWorker ? parseSpawnWorkerInput(call.arguments || "{}") : null;
   const dr = call.result && !call.result.isError ? parseDelegateResult(call.result.content) : null;
+  const receipt = isAsync ? routerReceiptCard(dr, input?.task ?? "") : null;
+  if (receipt) return receipt;
+  const routing = isAsync && input !== null && !input.agentId;
   const wr = call.result && !call.result.isError ? parseSpawnWorkerResult(call.result.content) : null;
   let status: "running" | "done" | "error";
   if (isAsync) {
@@ -752,14 +811,14 @@ function delegateStreamCard(call: {
     ? (wInput?.task ?? wInput?.purpose ?? (call.ended ? "" : "正在接收参数…"))
     : (input?.task ?? (call.ended ? "" : "正在接收参数…"));
   return {
-    cardKind: isWorker ? "worker" : (isAsync ? "async" : "delegate"),
+    cardKind: routing ? "router" : isWorker ? "worker" : (isAsync ? "async" : "delegate"),
     agentName: isWorker
       ? (wr?.workerName ?? wInput?.purpose ?? "正在创建…")
       : (dr?.agentName ?? input?.agentId ?? "…"),
     agentId: isWorker ? null : (input?.agentId ?? null),
     task: fallbackTask,
     status,
-    childConvId: (isWorker ? wr?.childConvId : dr?.childConvId)
+    childConvId: routing ? null : (isWorker ? wr?.childConvId : dr?.childConvId)
       ?? (status === "running"
         ? (chat.delegationChildByToolUse.get(call.id) ?? runningDelegationChildId.value)
         : null),
@@ -772,6 +831,29 @@ function delegateStreamCard(call: {
 function openChildConv(childId: string) {
   chat.openConversationAtTrajectory(childId);
 }
+
+let channelNavigation = 0;
+const channelJump = ref<{ channelId: string; taskRef: string | null } | null>(null);
+async function openDelegationChannel(target: { channelId: string; taskRef: string | null }) {
+  const token = ++channelNavigation;
+  const from = chat.activeConvId;
+  await chat.loadConversations();
+  if (token !== channelNavigation || from !== chat.activeConvId) return;
+  channelJump.value = target;
+  chat.openTrajectoryNext = false;
+  chat.selectConversation(target.channelId);
+}
+watch([() => chat.activeConvId, () => chat.msgLoading], async ([cid, loading]) => {
+  const target = channelJump.value;
+  if (!target) return;
+  if (cid !== target.channelId) { channelJump.value = null; return; }
+  if (loading) return;
+  channelJump.value = null;
+  if (target.taskRef && !chat.msgLoadError) {
+    await nextTick();
+    if (chat.activeConvId === target.channelId) await jumpToTurn(target.taskRef);
+  }
+}, { flush: "post" });
 
 // ===== C5：update_plan 计划卡片（PlanCard 的取数层）=====
 /** 历史 tool_use 的计划卡片取数：Err（校验失败）→ null 落回通用行承载错误。 */
@@ -824,8 +906,10 @@ const messageGroups = computed<MessageGroup[]>(() => {
     const sender = msg.sender_agent_id ?? null;
     const mergeable =
       msg.role === "assistant" &&
+      !taskReportOf(msg) &&
       prev !== undefined &&
       prev.role === "assistant" &&
+      !taskReportOf(prev.items[0].msg) &&
       prev.model === (msg.model ?? null) &&
       prev.sender === sender;
     if (mergeable) {
@@ -851,6 +935,8 @@ const messageGroups = computed<MessageGroup[]>(() => {
 // 与消息组交错渲染（useChannel 尾部窗口拉取 + bus 增量）。
 const { notices: channelNotices, electionCards, electionVoteIds } = useChannel();
 const isChannelConv = computed(() => chat.activeConversation?.kind === "channel");
+const isRouterAudit = computed(() => chat.activeConversation?.kind === "router");
+const channelArchived = computed(() => isChannelConv.value && chat.activeConversation?.archived_at != null);
 
 /** 交错渲染单元（频道）：通知条 | 选举聚合卡——统一按 created_at 排序与消息
  *  组交错。选举卡是 useChannel 对一届选举 started→vote×N→result 的渲染前聚合
@@ -868,6 +954,12 @@ const allInterstitials = computed<Interstitial[]>(() => {
   }));
   return [...ns, ...cs].sort((a, b) => a.time - b.time);
 });
+
+/** 首次协作指引只用于确认空白的可编辑入口，不遮盖加载、错误或已有执行记录。 */
+const showCollaborationWelcome = computed(() => isChannelConv.value
+  && !channelArchived.value && !chat.msgLoading && !chat.sending
+  && !chat.msgLoadError && !chat.lastError && !chat.loadingMore && !chat.loadMoreError
+  && chat.messages.length === 0 && allInterstitials.value.length === 0);
 
 /** 渲染层分组：给每组注入「组开始前发生」的频道交错单元（preInterstitials）。
  *  每个交错单元只消费一次——挂到**首个**开始时间不早于它的组（双指针线性扫，
@@ -995,15 +1087,14 @@ function sentDuringGeneration(item: GroupedItem): boolean {
 }
 
 /** 频道成员身份头取数（sender_agent_name 快照优先，agent store 兜底——成员
- *  可能已删；coordinator = 频道视图当前统筹位，非历史事实的当下投影）。 */
-function channelSenderOf(g: MessageGroup): { name: string; image: string | null; coordinator: boolean } | null {
+ *  可能已删；不叠加旧统筹位等当前角色投影）。 */
+function channelSenderOf(g: MessageGroup): { name: string; image: string | null } | null {
   const id = g.sender;
   if (!id) return null;
   const a = agent.getById(id);
   return {
     name: g.items[0].msg.sender_agent_name || a?.name || "已退出成员",
     image: a?.avatar ?? null,
-    coordinator: chat.channelView?.coordinator_agent_id === id,
   };
 }
 
@@ -1021,7 +1112,7 @@ function groupTimeRange(g: MessageGroup): string {
 /** 该 item 是否是当前正在流式的 assistant（活跃生成目标）。
  *  依据：sending 期间 messages 末条恒为流式 assistant 占位。*/
 function isLiveAssistant(item: GroupedItem): boolean {
-  return chat.sending && item.msg.role === "assistant" && item.idx === chat.messages.length - 1;
+  return chat.sending && !chat.routerActive && item.msg.role === "assistant" && item.idx === chat.messages.length - 1;
 }
 
 /** 条目有效正文：live assistant 从激活桶读流式文本，历史消息读落地 content。
@@ -1384,15 +1475,16 @@ const RESUMABLE_REASONS = new Set([
       v-if="chat.lastError"
       variant="banner"
       class="chat-error-banner"
-      :title="chat.lastFailedSend ? '发送失败' : '请求出错'"
+      :title="configLoadFailed ? 'Agent 配置需要修复' : chat.lastFailedSend ? '发送失败' : '请求出错'"
       :detail="chat.lastError"
-      :retry-label="chat.lastFailedSend ? '重试' : null"
-      :action-label="errorActionable ? '去检查配置' : undefined"
+      :retry-label="!isRouterAudit && !configLoadFailed && chat.lastFailedSend ? '重试' : null"
+      :action-label="configLoadFailed ? (configYamlPath ? (openingConfig ? '打开中…' : '打开 agent.yaml') : '去检查配置') : errorActionable ? '去检查配置' : undefined"
       dismissible
       @retry="retryLastSend"
-      @action="router.push('/settings/agents')"
+      @action="fixErrorConfig"
       @dismiss="chat.clearConvError()"
     />
+    <ErrorBanner v-if="configLoadFailed && configOpenError" variant="inline" title="配置文件未打开" :detail="configOpenError" :retry-label="null" />
     <!-- 消息加载失败（UI-3 批：空白消息区不再静默——错误态 + 重试） -->
     <ErrorBanner
       v-if="chat.msgLoadError"
@@ -1421,7 +1513,14 @@ const RESUMABLE_REASONS = new Set([
       </div>
     </div>
     <div v-else-if="!chat.activeConvId" class="state-hint">选择一个对话开始</div>
-    <div v-else-if="chat.messages.length === 0" class="state-hint">开始一段新的对话</div>
+    <template v-else-if="chat.messages.length === 0">
+      <section v-if="showCollaborationWelcome" class="state-hint collaboration-welcome">
+        <h2>{{ PROJECT_COLLABORATION_LABEL }}</h2>
+        <p>描述你要完成的任务，Agent 会根据需要分工推进，并在这里汇总进展与结果。</p>
+      </section>
+      <div v-else-if="channelArchived && !chat.msgLoadError && !chat.lastError" class="state-hint">暂无协作记录 · 已归档，只读保留</div>
+      <div v-else-if="!isChannelConv && !chat.msgLoadError && !chat.lastError" class="state-hint">{{ isRouterAudit ? '暂无审计记录' : '开始一段新的对话' }}</div>
+    </template>
     <TransitionGroup v-else name="msg" tag="div" class="messages-container">
       <template v-for="group in renderGroups" :key="group.key">
         <!-- 日期分组标签（基于组首）-->
@@ -1434,18 +1533,19 @@ const RESUMABLE_REASONS = new Set([
         <!-- data-mid=组首消息 id：useScrollFollow 锚点捕获/恢复的 DOM 定位符。
              channel-msg：频道 assistant 组——外层气泡退位（背景移 .assistant-body）-->
         <div :class="['message-group', group.role, { 'channel-msg': isChannelConv && group.role === 'assistant' }]" :data-mid="group.items[0].msg.id">
-          <!-- ===== 用户消息组（单条，透明壳）===== -->
-          <template v-if="group.role === 'user'">
-            <!-- 批 P2-1b 方案 A：异步委派/worker 回投（来源=本会话子会话）渲染为
-                 任务汇报卡——系统事实不占用户气泡位（用户手测：右侧气泡感官差）。
-                 数据层不动（inbox 物化照旧），仅呈现分支。 -->
+          <!-- 任务回投依真实 parent 边核验；Router 的 assistant 汇报复用同一卡。 -->
             <TaskReportCard
               v-if="taskReportOf(group.items[0].msg)"
               :info="taskReportOf(group.items[0].msg)!"
               :agent-id="convAgentIdOf(taskReportOf(group.items[0].msg)!.sourceConvId)"
+              :can-continue="canContinueTaskReport(group.items[0].msg)"
+              :quoted="quotedId === group.items[0].msg.id"
               @open-task="openChildConv(taskReportOf(group.items[0].msg)!.sourceConvId)"
+              @continue-task="quoteMessage(group.items[0].msg.id, 'assistant')"
             />
-            <div v-else class="message-content user">
+          <!-- ===== 用户消息组（单条，透明壳）===== -->
+          <template v-else-if="group.role === 'user'">
+            <div class="message-content user">
               <div v-if="cleanUserContent(group.items[0].msg.content) || hasUserMedia(group.items[0].msg) || parseReferenceBlocks(group.items[0].msg.content_blocks).length > 0" class="message-bubble">
                 <!-- MA-3 跨会话来件：来源标注头（点击跳源会话；源已删纯展示）。
                      检测 = incoming_source 元数据优先（权威），无元数据回退
@@ -1557,7 +1657,7 @@ const RESUMABLE_REASONS = new Set([
                     <svg v-else-if="copiedId === 'fail:' + group.items[0].msg.id" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ip-danger-base)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
                     <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ip-success-base)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
                   </button>
-                  <button class="copy-btn" :title="quotedId === group.items[0].msg.id ? '已加入输入框引用' : '引用'" @click="quoteMessage(group.items[0].msg.id, 'user')">
+                  <button v-if="!isRouterAudit" class="copy-btn" :title="quotedId === group.items[0].msg.id ? '已加入输入框引用' : '引用'" @click="quoteMessage(group.items[0].msg.id, 'user')">
                     <svg v-if="quotedId !== group.items[0].msg.id" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>
                     <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ip-success-base)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
                   </button>
@@ -1572,13 +1672,12 @@ const RESUMABLE_REASONS = new Set([
                  wrap 转 grid 两列（头像独立左列 36px + 身体列），头像气泡外、昵称在
                  气泡上方；气泡背景/圆角/padding 下放给 .assistant-body（外层退位透明）。
                  1v1 态 wrap/body 双层透明直通，视觉与旧结构等价（头部已有 agent 身份）。
-                 单值包装取数（委派卡同款先例）；统筹者 Shield 是当下投影非历史事实 -->
+                 单值包装取数（委派卡同款先例），历史名字快照保持不变 -->
             <div class="assistant-wrap" :class="{ channel: isChannelConv }">
               <template v-for="sender in [channelSenderOf(group)]" :key="sender ? 'ch-head' : 'ch-none'">
                 <EntityAvatar v-if="isChannelConv && sender" :name="sender.name" :image="sender.image" size="lg" class="channel-avatar" />
                 <div v-if="isChannelConv && sender" class="channel-sender-head">
                   <span class="channel-sender-name">{{ sender.name }}</span>
-                  <Shield v-if="sender.coordinator" :size="12" class="channel-sender-shield" aria-hidden="true" />
                   <!-- 触发来源吸入标注（⑫ 图标化）：本气泡成员是被谁唤醒的——
                        AtSign=用户 @ 点名 / CornerUpRight=成员间接力；发起者进 hover title -->
                   <span v-if="group.mentionSource" class="channel-mention-src" :title="group.mentionSource.title">
@@ -1730,9 +1829,13 @@ const RESUMABLE_REASONS = new Set([
                           :task="d.task"
                           :status="d.status"
                           :child-conv-id="d.childConvId"
+                          :channel-conv-id="d.channelConvId"
+                          :task-ref="d.taskRef"
+                          :note="d.note"
                           :finish-reason="d.finishReason"
                           :rounds="d.rounds"
                           @open-child="openChildConv"
+                          @open-channel="openDelegationChannel"
                         />
                         <template v-if="d.hasError && !isToolsCollapsed(group)">
                           <div class="tool-toggle" @click="toggleToolCall(tu.id)">
@@ -1821,9 +1924,13 @@ const RESUMABLE_REASONS = new Set([
                         :task="d.task"
                         :status="d.status"
                         :child-conv-id="d.childConvId"
+                        :channel-conv-id="d.channelConvId"
+                        :task-ref="d.taskRef"
+                        :note="d.note"
                         :finish-reason="d.finishReason"
                         :rounds="d.rounds"
                         @open-child="openChildConv"
+                        @open-channel="openDelegationChannel"
                       />
                       <template v-else>
                         <!-- C5：流式中的计划卡片（参数逐字到达，解析成功即出卡）；Err 落回通用行 -->
@@ -1918,7 +2025,7 @@ const RESUMABLE_REASONS = new Set([
                     <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ip-success-base)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
                 </button>
                 <!-- 引用整组（组首 id；后端按连续 assistant 组展开=一次完整回答） -->
-                <button class="copy-btn" :title="quotedId === group.items[0].msg.id ? '已加入输入框引用' : '引用'" @click="quoteMessage(group.items[0].msg.id, 'assistant')">
+                <button v-if="!isRouterAudit" class="copy-btn" :title="quotedId === group.items[0].msg.id ? '已加入输入框引用' : '引用'" @click="quoteMessage(group.items[0].msg.id, 'assistant')">
                   <svg v-if="quotedId !== group.items[0].msg.id" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>
                   <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--ip-success-base)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
                 </button>
@@ -1937,7 +2044,7 @@ const RESUMABLE_REASONS = new Set([
     </TransitionGroup>
 
     <!-- 配置提案审批卡片（内联） -->
-    <div v-if="chat.pendingProposal" class="proposal-wrapper">
+    <div v-if="chat.pendingProposal && !isRouterAudit" class="proposal-wrapper">
       <ConfigProposalCard :proposal="chat.pendingProposal" />
     </div>
 
@@ -1947,7 +2054,7 @@ const RESUMABLE_REASONS = new Set([
       <!-- 预算 HUD 已迁 ChatInput 输入框下方（2026-08-22）；budget_exceeded 的
            具体数字仍由 finishReasonLabel 行内联 -->
       <button
-        v-if="RESUMABLE_REASONS.has(chat.lastFinishReason) && !chat.sending"
+        v-if="!isRouterAudit && RESUMABLE_REASONS.has(chat.lastFinishReason) && !chat.sending"
         class="continue-btn"
         title="任务状态完好，发送「继续」即可接着跑"
         @click="chat.sendMessage('继续')"
@@ -2296,8 +2403,6 @@ const RESUMABLE_REASONS = new Set([
    caption-12 → body-sm-13 醒目化；margin 归零（grid row-gap 接管行距） */
 .channel-sender-head { display:flex; align-items:center; gap:var(--ip-spacing-1_5); }
 .channel-sender-name { font-size: var(--ip-text-body-sm-size); font-weight: var(--ip-font-weight-medium); color:var(--ip-color-text-secondary); }
-/* Shield 进文本流：显式 inline-block（base.css svg display:block reset 陷阱） */
-.channel-sender-shield { display:inline-block; color:var(--ip-primary-600); }
 /* 触发来源吸入标注（⑫ 图标化）：昵称行尾一枚 12px 图标（AtSign/CornerUpRight，
    tertiary 灰弱于昵称本体；显式 inline-block 防 base.css svg 块级化）——文字
    形态「@来源名」易被误读成气泡主人 @ 了谁，改由 hover title 承载发起者 */
@@ -2349,6 +2454,21 @@ const RESUMABLE_REASONS = new Set([
 
 /* ===== 状态 ===== */
 .state-hint { height:100%; display:flex; align-items:center; justify-content:center; gap: var(--ip-spacing-2); color:var(--ip-color-text-tertiary); font-size:var(--ip-text-body-sm-size); }
+.collaboration-welcome {
+  flex-direction: column;
+  padding: var(--ip-spacing-6);
+  text-align: center;
+}
+.collaboration-welcome h2 {
+  font-size: var(--ip-text-h3-size);
+  font-weight: var(--ip-font-weight-semibold);
+  color: var(--ip-color-text-primary);
+}
+.collaboration-welcome p {
+  max-width: 34em;
+  color: var(--ip-color-text-secondary);
+  line-height: var(--ip-text-body-sm-lh);
+}
 
 /* 骨架屏：消息列表加载中 */
 .msg-skeleton { display:flex; flex-direction:column; gap:var(--ip-spacing-6); padding: var(--ip-spacing-6); }

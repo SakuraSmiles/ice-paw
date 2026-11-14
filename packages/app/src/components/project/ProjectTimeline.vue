@@ -13,6 +13,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onMounted, ref, watch } from "vue";
 import { X } from "@lucide/vue";
+import { useRouter } from "vue-router";
 import {
   buildRows,
   chatOnlyHidden,
@@ -34,6 +35,11 @@ import PanelResizeHandle from "../common/PanelResizeHandle.vue";
 
 const props = defineProps<{ projectId: string }>();
 const chat = useChatStore();
+const router = useRouter();
+function openConversation(id: string) {
+  void chat.openConversationAtTrajectory(id);
+  void router.push("/");
+}
 
 // 项目会话集谓词（live 通知过滤）：chat store 的 project_id 缓存（侧栏常驻加载）。
 // 直链进入时 store 可能未拉——此时已载会话集兜底（有事件的会话必在其中）。
@@ -109,6 +115,9 @@ function selectRow(row: TrajectoryRow) {
 // ---- 检查器宽度：与单会话轨迹视图共享存储 key（同一使用偏好） ----
 const {
   width: inspWidth,
+  minWidth: inspMinWidth,
+  maxWidth: inspMaxWidth,
+  resizeByKeyboard: resizeInspByKeyboard,
   dragging: inspDragging,
   startDrag: onInspResizeStart,
   reset: resetInspWidth,
@@ -270,11 +279,16 @@ onActivated(async () => {
       <template v-if="selectedRow">
         <PanelResizeHandle
           flow="inline"
+          label="调整项目轨迹检查器宽度"
+          :min="inspMinWidth"
+          :max="inspMaxWidth"
+          :value="inspWidth"
           :class="{ 'pt-resizing': inspDragging }"
           @dragstart="onInspResizeStart"
           @reset="resetInspWidth"
+          @resizekey="resizeInspByKeyboard"
         />
-        <TrajectoryInspector :row="selectedRow" :style="{ width: `${inspWidth}px` }" @close="selectedRow = null" />
+        <TrajectoryInspector :row="selectedRow" :style="{ width: `${inspWidth}px` }" @close="selectedRow = null" @open-conversation="openConversation" />
       </template>
     </div>
   </div>

@@ -135,6 +135,7 @@ pub mod kind {
     pub const CHANNEL_ELECTION: &str = "channel_election";
     pub const CHANNEL_COORDINATOR: &str = "channel_coordinator";
     pub const CHANNEL_MENTION: &str = "channel_mention";
+    pub const CHANNEL_ROUTER_MIGRATED: &str = "channel_router_migrated";
     /// 临时 Worker 原语两 kind（Router 化批 P1-4，roadmap §5）：出生 spec
     /// （完整档案落事件——可还原性）与生命周期终态（ready 必附验收性产出摘要）。
     /// 两事件均落 **worker 会话**的事件流（出生证明与生命终场同场可溯；父会话的
@@ -142,6 +143,10 @@ pub mod kind {
     /// derive skip 臂与前端 EV_KIND_TO_FILTER、summarizeEvent 同步。
     pub const WORKER_SPAWNED: &str = "worker_spawned";
     pub const WORKER_LIFECYCLE: &str = "worker_lifecycle";
+    pub const ROUTER_DECISION: &str = "router_decision";
+    pub const ROUTER_ATTACHMENT_ACCESS: &str = "router_attachment_access";
+    pub const ROUTER_REQUEST_SUBMITTED: &str = "router_request_submitted";
+    pub const ROUTER_MODEL_CALL: &str = "router_model_call";
 }
 
 // =========================================================================
@@ -150,6 +155,21 @@ pub mod kind {
 
 fn version_one() -> u8 {
     1
+}
+
+/// One-time transition from legacy channel execution. This is not a task
+/// completion; its event seq bounds future consumption without changing history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelRouterMigratedPayload {
+    pub v: u8,
+    pub from_mode: String,
+    pub to_mode: String,
+    pub migration_version: i64,
+    pub project_id: Option<String>,
+    /// Audit snapshot only. Message rowids can be reused after deletion, so
+    /// consumers must use the migration event seq as the durable boundary.
+    pub last_user_rowid: i64,
+    pub history_policy: String,
 }
 
 /// 消息类 payload（blocks 含图）的当前版本：v2 = Image 走 `image_ref` 轻量
@@ -290,6 +310,9 @@ pub struct AssistantMessagePayload {
     /// 频道发言者（C10 双轨事件侧；1v1 回合 None = 隐含会话 agent，零标注）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<SenderMeta>,
+    /// Router 汇报来源子任务；普通 assistant 消息缺省 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_source: Option<IncomingSourceMeta>,
     /// 工具轮序（0 起）
     pub round: u32,
     /// 自动续写（finish_reason=length/max_tokens 触发的同气泡续写）
@@ -907,6 +930,7 @@ pub async fn log_assistant_message(
         token_count,
         duration_ms,
         sender: ctx.sender_meta(),
+        incoming_source: None,
         round,
         continuation,
     };
@@ -919,6 +943,30 @@ pub async fn log_assistant_message(
         &payload,
     )
     .await;
+}
+
+/// Router 模板汇报，来源沿既有 incoming 元数据投影；不会伪造模型调用或用户发言。
+pub async fn log_router_report(
+    pool: &SqlitePool,
+    ctx: &EventCtx,
+    message_id: &str,
+    content: &str,
+    blocks: &[ContentBlock],
+    source: Option<&IncomingSourceMeta>,
+) {
+    let payload = AssistantMessagePayload {
+        v: version_two(),
+        model: None,
+        content: content.into(),
+        blocks: refify_blocks(message_id, blocks),
+        token_count: None,
+        duration_ms: None,
+        sender: ctx.sender_meta(),
+        incoming_source: source.cloned(),
+        round: 0,
+        continuation: false,
+    };
+    append_event(pool, ctx, kind::ASSISTANT_MESSAGE, &ctx.agent_actor(), Some(message_id), &payload).await;
 }
 
 /// 工具执行审计（arguments/result 与 tool_calls 表同一截断策略）。
@@ -1102,7 +1150,7 @@ pub async fn log_turn_ended(
 /// 根治批），与「用户立刻发消息开新 turn」并发时靠它结构排除误杀。
 ///
 /// 返回补记条数（0 = 干净启动，零写入）。查询失败仅 warn 不阻断启动——
-/// 与 heal_checksum_drift / fix_orphan_tool_results 同款 boot 自愈定位。
+/// 与 fix_orphan_tool_results 同款 boot 自愈定位。
 pub async fn sweep_interrupted_turns(pool: &SqlitePool, boot_at: &str) -> usize {
     let open = match repo::session_event::find_open_turns(pool, boot_at).await {
         Ok(o) => o,
@@ -1291,6 +1339,22 @@ pub async fn log_worker_spawned(
     append_event(pool, ctx, kind::WORKER_SPAWNED, &actor, None, payload).await;
 }
 
+/// Router 子任务的出生配置必须先成为持久事实，再允许进入执行。
+/// 旧提案/晋升入口的 best-effort 契约保持，由新执行入口显式选择严格版本。
+pub async fn log_worker_spawned_strict(
+    pool: &SqlitePool,
+    ctx: &EventCtx,
+    payload: &WorkerSpawnedPayload,
+) -> crate::error::AppResult<()> {
+    let actor = format!("agent:{}", payload.creator_agent_id);
+    session_event::append(pool, &ctx.conv_id, kind::WORKER_SPAWNED, &actor,
+        Some(&ctx.turn_id), None, &serde_json::to_string(payload)?).await?;
+    let _ = event_bus().send(SessionEventAppended {
+        conversation_id: ctx.conv_id.clone(), kind: kind::WORKER_SPAWNED.into(),
+    });
+    Ok(())
+}
+
 /// 临时 worker 生命周期终态（落 worker 会话流；actor 同创建者——worker 无自主
 /// 权威，事实归因到派活方）。
 pub async fn log_worker_lifecycle(
@@ -1300,6 +1364,169 @@ pub async fn log_worker_lifecycle(
 ) {
     let actor = format!("agent:{}", payload.worker_agent_id);
     append_event(pool, ctx, kind::WORKER_LIFECYCLE, &actor, None, payload).await;
+}
+
+/// Router 决定与执行事实分阶段追加，planned 绝不冒充实际已启动。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterDecisionPayload {
+    pub v: u8,
+    pub decision_id: String,
+    pub phase: String,
+    pub action: String,
+    pub trigger: RouterTrigger,
+    pub source_conversation_id: String,
+    pub router_agent_id: Option<String>,
+    pub router_conversation_id: Option<String>,
+    pub candidates: Vec<RouterCandidate>,
+    pub targets: Vec<RouterDispatchTarget>,
+    pub reason: String,
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_attempts: Vec<RouterModelAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_plan: Option<serde_json::Value>,
+}
+
+/// 实际零工具调用快照，只在 Router 系统流保存；开始/结束分别追加，绝不覆写。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterModelCallPayload {
+    pub v: u8,
+    pub call_id: String,
+    pub decision_id: String,
+    pub phase: String,
+    pub model_profile_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub max_tokens: i32,
+    pub temperature: f64,
+    pub started_at: String,
+    pub duration_ms: Option<u64>,
+    pub messages: Vec<crate::infra::protocol::ChatMessage>,
+    pub output: Option<String>,
+    pub status: String,
+    pub usage: Option<TokenUsage>,
+    pub error: Option<String>,
+}
+
+pub async fn log_router_model_call(
+    pool: &SqlitePool,
+    ctx: &EventCtx,
+    payload: &RouterModelCallPayload,
+) -> crate::error::AppResult<()> {
+    session_event::append(pool, &ctx.conv_id, kind::ROUTER_MODEL_CALL,
+        &ctx.agent_actor(), Some(&ctx.turn_id), None, &serde_json::to_string(payload)?).await?;
+    let _ = event_bus().send(SessionEventAppended {
+        conversation_id: ctx.conv_id.clone(), kind: kind::ROUTER_MODEL_CALL.into(),
+    });
+    Ok(())
+}
+
+/// 每档调用单独归因；未收到 provider 用量时保持 None，不估算成已测量成本。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterModelAttempt {
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub model_profile_id: Option<String>,
+    pub model: String,
+    pub status: String,
+    pub usage: Option<TokenUsage>,
+}
+
+/// 私聊任务进入频道的原始事实；与消息及 router_requests 投影同事务追加。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterRequestSubmittedPayload {
+    pub v: u8,
+    pub origin_conversation_id: String,
+    pub origin_agent_id: String,
+    pub origin_turn_id: String,
+    pub origin_tool_use_id: String,
+    pub channel_conversation_id: String,
+    pub channel_message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterTrigger {
+    pub kind: String,
+    pub reference_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterCandidate {
+    pub agent_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterDispatchTarget {
+    pub agent_id: String,
+    pub child_conversation_id: String,
+}
+
+/// 引擎在子任务执行前签发的附件读取来源；模型文本与普通引用块不能自行授予。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterAttachmentAccessPayload {
+    pub v: u8,
+    pub parent_conversation_id: String,
+    pub source_message_ids: Vec<String>,
+    pub initial_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<RouterChildExecutionIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterChildExecutionIdentity {
+    pub agent_id: String,
+    pub model_profile_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub workspace_path: Option<String>,
+}
+
+pub async fn log_router_attachment_access(
+    pool: &SqlitePool,
+    ctx: &EventCtx,
+    payload: &RouterAttachmentAccessPayload,
+) -> crate::error::AppResult<()> {
+    let json = serde_json::to_string(payload)?;
+    session_event::append(pool, &ctx.conv_id, kind::ROUTER_ATTACHMENT_ACCESS,
+        &ctx.agent_actor(), Some(&ctx.turn_id), None, &json).await?;
+    let _ = event_bus().send(SessionEventAppended {
+        conversation_id: ctx.conv_id.clone(),
+        kind: kind::ROUTER_ATTACHMENT_ACCESS.into(),
+    });
+    Ok(())
+}
+
+/// 调度前的审计是执行前置条件：写失败向上传播，不能发起无记录的分派。
+pub async fn log_router_decision(
+    pool: &SqlitePool,
+    ctx: &EventCtx,
+    payload: &RouterDecisionPayload,
+) -> crate::error::AppResult<()> {
+    let json = serde_json::to_string(payload)?;
+    session_event::append(
+        pool,
+        &ctx.conv_id,
+        kind::ROUTER_DECISION,
+        &ctx.agent_actor(),
+        Some(&ctx.turn_id),
+        None,
+        &json,
+    )
+    .await?;
+    let _ = event_bus().send(SessionEventAppended {
+        conversation_id: ctx.conv_id.clone(),
+        kind: kind::ROUTER_DECISION.into(),
+    });
+    Ok(())
 }
 
 // =========================================================================

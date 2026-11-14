@@ -84,16 +84,13 @@ impl McpClient for ReadAttachmentPageTool {
             )));
         }
 
-        // 越权守卫：消息必须属于当前会话。message_attachments 表不带会话维度，
-        // 不校验则可读任意会话的附件正文。
-        let msg_conv = repo::message::conversation_id(&ctx.pool, &parsed.message_id)
-            .await?
-            .ok_or_else(|| AppError::Validation("消息不存在或无分页附件".into()))?;
-        if msg_conv != ctx.conv_id {
-            return Err(AppError::Validation(
-                "无权读取其它会话的附件（message_id 不属于当前会话）".into(),
-            ));
-        }
+        // Same-conversation access or an engine-audited transfer from the parent channel.
+        super::delegate_async::child_input::ensure_attachment_access(
+            &ctx.pool,
+            &ctx.conv_id,
+            &parsed.message_id,
+        )
+        .await?;
 
         let total =
             repo::message_attachment::count_by_message(&ctx.pool, &parsed.message_id).await?;

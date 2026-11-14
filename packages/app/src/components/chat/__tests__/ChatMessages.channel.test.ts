@@ -141,13 +141,13 @@ describe("ChatMessages 频道渲染", () => {
     expect(groups[1].attributes("data-mid")).toBe("a3");
   });
 
-  it("统筹者 Shield 微标 = channelView 当下投影（ag1 是统筹 → 唯一头带盾）", async () => {
+  it("旧 coordinator 投影不再给发言人添加当前统筹者徽标", async () => {
     const w = await mountChannel([
       msg({ id: "a1", role: "assistant", content: "写手", sender_agent_id: "ag1", sender_agent_name: "写手" }),
       msg({ id: "a2", role: "assistant", content: "审校", sender_agent_id: "ag2", sender_agent_name: "审校" }),
     ]);
-    expect(w.findAll(".channel-sender-shield").length).toBe(1);
-    expect(w.find(".channel-sender-head .channel-sender-shield").exists()).toBe(true);
+    expect(w.find(".channel-sender-shield").exists()).toBe(false);
+    expect(w.findAll(".channel-sender-name").map((n) => n.text())).toEqual(["写手", "审校"]);
   });
 
   it("名字链：sender_agent_name 快照优先；null 快照走 store；双查无 →「已退出成员」", async () => {
@@ -236,10 +236,12 @@ describe("ChatMessages 频道渲染", () => {
     // 投票行不占气泡位（data-mid 无 vote-1）；当选感言照常
     expect(w.find('[data-mid="vote-1"]').exists()).toBe(false);
     expect(w.find('[data-mid="a1"]').exists()).toBe(true);
-    // 进行中卡（无 result）显示状态胶囊而非结果行
+    // 旧版未结卡（无 result）如实显示缺少结果，不表现为当前正在选举。
     ch.electionCards.value = [{ ...card, key: "election:e2", result: null }];
     await flushPromises();
-    expect(w.find(".election-head-status").text()).toBe("进行中");
+    expect(w.find(".election-head-status").text()).toBe("未记录结果");
+    expect(w.find(".election-card").text()).toContain("旧版历史");
+    expect(w.find(".election-card").text()).not.toMatch(/进行中|投票中/);
     expect(w.find(".election-result").exists()).toBe(false);
   });
 

@@ -3,7 +3,7 @@
 //! no filesystem writes: invocation itself is the protected side effect.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ use crate::harness::authority::{AuthorizationDecision, PathAuthSession, PathWhit
 use crate::harness::event_log::EventCtx;
 use crate::harness::mcp::{AuthorizationLevel, McpClient, McpRegistry, ToolContext};
 use crate::harness::r#loop::emitter::LoopEmitter;
+use crate::infra::auth_path::test_support::TestTree;
 use crate::infra::cancel::CancellationToken;
 use crate::infra::protocol::{AuthScope, ContentBlock, ToolAuthResponse};
 
@@ -791,4 +792,208 @@ async fn rejected_or_cancelled_task_approval_does_not_leak_into_the_next_turn() 
         );
         assert!(base.is_empty().await);
     }
+}
+
+async fn linked_workspace_fixture() -> (TestTree, Fixture) {
+    let mut tree = TestTree::new();
+    let workspace = tree.dir("workspace");
+    let outside = tree.dir("outside");
+    tree.link_dir("workspace/link", &outside);
+    let mut fixture = Fixture::new().await;
+    fixture.root = tree.root.clone();
+    fixture.ctx.workspace = Some(workspace.to_string_lossy().into_owned());
+    fixture
+        .registry
+        .register(Arc::new(CountingTool {
+            name: "write_file",
+            calls: fixture.calls.clone(),
+            level: AuthorizationLevel::PathWhitelist,
+        }))
+        .await;
+    (tree, fixture)
+}
+
+fn assert_path_value(actual: &Value, expected: &Path) {
+    // Canonical Windows paths can carry a verbatim prefix; it is not a different
+    // destination. Compare with the same platform-aware key used by grants.
+    assert_eq!(
+        crate::infra::path_norm::auth_cache_key(actual.as_str().expect("path string")),
+        crate::infra::path_norm::auth_cache_key(&expected.to_string_lossy()),
+    );
+}
+
+#[tokio::test]
+async fn external_link_targets_require_approval_even_with_workspace_path_grants() {
+    let (tree, mut f) = linked_workspace_fixture().await;
+    tree.file("outside/existing.txt");
+    for suffix in ["existing.txt", "new/note.txt"] {
+        for grant in ["workspace", "whitelist", "session_directory"] {
+            f.whitelist.allowed_paths.clear();
+            f.session.clear().await;
+            match grant {
+                "whitelist" => f.whitelist.allowed_paths.push(f.path("workspace")),
+                "session_directory" => {
+                    f.session.mark_dir_authorized(&f.path("workspace")).await;
+                }
+                _ => {}
+            }
+            let alias = f.path(&format!("workspace/link/{suffix}"));
+            let actual = tree.path(&format!("outside/{suffix}"));
+            let args = json!({"path": alias, "content": "count only"});
+            let (blocks, _) = f
+                .with_approval("write_file", &args, deny(), |request| {
+                    assert_path_value(&request["file_path"], &actual);
+                    assert_path_value(&request["directory_path"], actual.parent().unwrap());
+                    assert_eq!(request["paths"][0]["path"], alias);
+                    assert_eq!(request["paths"][0]["key"], "path");
+                    assert_path_value(&request["paths"][0]["resolved_path"], &actual);
+                    assert_eq!(request["paths"][0]["requires_approval"], true);
+                    assert_eq!(
+                        request["arguments"],
+                        args.to_string(),
+                        "approval cannot rewrite tool arguments"
+                    );
+                })
+                .await;
+            assert_result(&blocks, true);
+            assert_eq!(f.calls(), 0, "{grant} must not cover outside/{suffix}");
+        }
+    }
+    assert!(
+        !tree.path("outside/new").exists(),
+        "denial must not create external directories"
+    );
+}
+
+#[tokio::test]
+async fn copy_and_move_show_the_real_ungranted_link_destination() {
+    let (tree, f) = linked_workspace_fixture().await;
+    let source = tree.file("workspace/source.txt");
+    let destination = f.path("workspace/link/copied.txt");
+    let actual = tree.path("outside/copied.txt");
+    let args = json!({"source": source.to_string_lossy(), "destination": destination});
+    for tool in ["copy_file", "move_file"] {
+        let (blocks, _) = f
+            .with_approval(tool, &args, deny(), |request| {
+                assert_eq!(request["paths"].as_array().unwrap().len(), 2);
+                assert_eq!(request["paths"][0]["requires_approval"], false);
+                assert_eq!(request["paths"][1]["requires_approval"], true);
+                assert_eq!(request["paths"][1]["path"], destination);
+                assert_path_value(&request["paths"][1]["resolved_path"], &actual);
+                assert_path_value(&request["file_path"], &actual);
+                assert_path_value(&request["directory_path"], &tree.path("outside"));
+                assert_eq!(request["arguments"], args.to_string());
+            })
+            .await;
+        assert_result(&blocks, true);
+        assert_eq!(f.calls(), 0);
+        assert!(source.exists());
+        assert!(!actual.exists());
+    }
+}
+
+#[tokio::test]
+async fn ordinary_new_paths_and_links_within_workspace_still_execute_without_approval() {
+    let (mut tree, f) = linked_workspace_fixture().await;
+    let inside = tree.dir("workspace/inside");
+    tree.link_dir("workspace/internal-link", &inside);
+    for relative in [
+        "workspace/new/deep/file.txt",
+        "workspace/internal-link/new/file.txt",
+    ] {
+        let args = json!({"path": f.path(relative), "content": "count only"});
+        assert_result(&f.without_approval("write_file", &args).await, false);
+    }
+    assert_eq!(f.calls(), 2);
+}
+
+#[tokio::test]
+async fn this_dir_approval_of_link_target_remembers_the_real_external_directory() {
+    let (tree, f) = linked_workspace_fixture().await;
+    let args = json!({"path": f.path("workspace/link/first.txt"), "content": "count only"});
+    let (blocks, _) = f
+        .with_approval(
+            "write_file",
+            &args,
+            Response::Decide {
+                allowed: true,
+                scope: AuthScope::ThisDir,
+            },
+            |request| {
+                assert_path_value(&request["directory_path"], &tree.path("outside"));
+            },
+        )
+        .await;
+    assert_result(&blocks, false);
+    assert!(
+        f.session
+            .is_authorized(&f.path("outside/next.txt"), "write_file")
+            .await
+    );
+    assert!(
+        f.session
+            .is_authorized(&f.path("workspace/link/next.txt"), "write_file")
+            .await
+    );
+    assert!(
+        !f.session
+            .is_authorized(&f.path("workspace/unrelated.txt"), "write_file")
+            .await
+    );
+    assert!(!f.session.is_tool_authorized("write_file").await);
+
+    // Access through the real path must reuse the grant, proving it was not
+    // merely cached under the originally requested link spelling.
+    let direct = json!({"path": f.path("outside/next.txt"), "content": "count only"});
+    assert_result(&f.without_approval("write_file", &direct).await, false);
+    let sibling = json!({"path": f.path("outside-other/next.txt"), "content": "count only"});
+    let (blocks, _) = f
+        .with_approval("write_file", &sibling, deny(), |_| {})
+        .await;
+    assert_result(&blocks, true);
+    assert_eq!(f.calls(), 2);
+}
+
+#[tokio::test]
+async fn explicit_external_and_broad_grants_still_allow_link_targets() {
+    let (_tree, mut f) = linked_workspace_fixture().await;
+    let args = json!({"path": f.path("workspace/link/new.txt"), "content": "count only"});
+    f.session.mark_dir_authorized(&f.path("outside")).await;
+    assert_result(&f.without_approval("write_file", &args).await, false);
+    f.session.clear().await;
+
+    f.whitelist.allowed_paths.push(f.path("outside"));
+    assert_result(&f.without_approval("write_file", &args).await, false);
+    f.whitelist.allowed_paths.clear();
+
+    f.session.mark_tool_authorized("write_file").await;
+    assert_result(&f.without_approval("write_file", &args).await, false);
+    f.session.clear().await;
+
+    crate::harness::auto_approve::global()
+        .set(&f.ctx.conv_id, true)
+        .await;
+    let (emitter, _requests) = AuthEmitter::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.run(&emitter, "write_file", &args, &CancellationToken::new()),
+    )
+    .await;
+    crate::harness::auto_approve::global()
+        .set(&f.ctx.conv_id, false)
+        .await;
+    assert_result(
+        &result.expect("explicit automatic mode must still execute"),
+        false,
+    );
+    assert_eq!(emitter.count("chat:tool-auth-request"), 0);
+    assert_eq!(f.calls(), 4);
+
+    let (blocks, _) = f.with_approval("write_file", &args, deny(), |_| {}).await;
+    assert_result(&blocks, true);
+    assert_eq!(
+        f.calls(),
+        4,
+        "explicit broad grants must not leave path grants behind"
+    );
 }

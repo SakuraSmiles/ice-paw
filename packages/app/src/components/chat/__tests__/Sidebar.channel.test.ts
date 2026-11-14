@@ -1,12 +1,10 @@
 // Sidebar.channel.test.ts — 侧栏频道区块（§6.1）形态锁定：
-// ① 项目 scope 活频道一行（标题 + 「统筹 · 名」meta；无统筹者诚实「待选举」）
-//    ⚠️ 统筹者权威源 = project.agents role='coordinator'（2026-09-11 生产实案：
-//    旧实现读 conv.agent_id——ensure 投影未选举时回落最早成员 → 选举前谎报名字）
+// ① 项目 scope 固定「项目协作」入口（空闲留白，等待确认优先；时间移至悬停）
 // ② 频道不进普通会话列表（isUserChat 排除，恒由本区块独占渲染）
-// ③ 未开启 → 「开启频道」懒建入口（ensure_channel → 选中新建频道）；失败行内 caption
+// ③ 未开启 → 「开启项目协作」懒建入口（ensure_channel → 选中新建频道）；失败行内 caption
 // ④ 散落 scope = 归档频道只读行（「已归档」标；原项目删除 FK SET NULL 转散落）
 // ⑤ 搜索框移除回归锁（2026-09-10 拍板，随频道改版整体移除）
-// ⑥ 统筹位落定事件（channel_coordinator）→ 刷新项目列表，「待选举」回正
+// ⑥ 兼容旧 channel_coordinator 事件刷新数据，不恢复旧角色展示
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { mount, flushPromises } from "@vue/test-utils";
@@ -45,7 +43,7 @@ const agentRows = [
   { id: "ag9", name: "前统筹", provider: "zhipu", model: "glm-5.3", system_prompt: "", base_url: null, temperature: 0.7, max_tokens: 4096, extra_params: {}, sort_order: 0, cache_prompt: true, has_api_key: true, created_at: "", updated_at: "", avatar: null },
 ];
 
-/** 项目 fixture：agents 成员表（统筹者显示的权威源） */
+/** 项目 fixture：agents 成员表，包含旧版 coordinator 兼容数据。 */
 function proj(members: Array<{ agent_id: string; role: string }>) {
   return {
     id: "p1", name: "测试项目", description: "", icon: "folder", workspace_path: null,
@@ -65,13 +63,14 @@ async function mountSidebar() {
 describe("Sidebar 频道区块", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    localStorage.clear();
     mockInvoke.mockReset();
     mockInvoke.mockResolvedValue([] as never);
     push.mockReset();
     useAgentStore().list = agentRows as never;
   });
 
-  it("项目 scope 活频道：一行 + 统筹者名 meta（权威源 = project.agents coordinator）；不进普通会话列表", async () => {
+  it("项目内固定功能名与历史标题分开，空闲留白，等待确认优先于执行状态", async () => {
     const w = await mountSidebar();
     const chat = useChatStore();
     const project = useProjectStore();
@@ -85,16 +84,42 @@ describe("Sidebar 频道区块", () => {
 
     const item = w.find(".channel-block .channel-item");
     expect(item.exists()).toBe(true);
-    expect(item.find(".conv-name").text()).toBe("发布频道");
-    expect(item.find(".conv-agent-name").text()).toBe("统筹 · 写手");
-    // 有统筹者才出头像（未选举隐藏，防 fallback 成员头像配「待选举」的混淆）
-    expect(item.find(".conv-agent-avatar").exists()).toBe(true);
+    expect(item.find(".conv-name").text()).toBe("项目协作");
+    expect(item.find(".conv-time").exists()).toBe(false);
+    expect(item.find(".conv-meta").exists()).toBe(false);
+    expect(item.attributes("title")).toContain("测试项目 · 项目协作");
+    expect(item.attributes("title")).toContain("最近更新：");
+    expect(item.find(".conv-agent-tag").exists()).toBe(false);
+    expect(item.text()).not.toContain("Router");
+    // 当前频道不把任一旧成员投影显示为执行者。
+    expect(item.find(".conv-agent-avatar").exists()).toBe(false);
     // 频道独占渲染：普通会话列表（.conv-list）里只有普通会话
     const listNames = w.findAll(".conv-list .conv-item .conv-name").map((n) => n.text());
     expect(listNames).toEqual(["普通会话"]);
+
+    const stream = chat.ensureStream("ch-live");
+    stream.sending = true;
+    stream.routerActive = true;
+    await flushPromises();
+    expect(item.get(".stream-indicator").text()).toBe("进行中");
+    chat.advancePhase("ch-live", "chat:ask-user-request", {});
+    await flushPromises();
+    expect(item.get(".stream-indicator").text()).toBe("待你确认");
+    expect(item.find(".stream-bars").exists()).toBe(false);
+
+    // 真实待办即使没有运行桶也保留入口提示，且其它会话待办不串入当前项目。
+    stream.sending = false;
+    chat.pendingAuthRequests.set("ch-live", { payload: { request_id: "auth" }, receivedAt: Date.now() } as never);
+    await flushPromises();
+    expect(item.get(".stream-indicator").text()).toBe("待你确认");
+    chat.pendingAuthRequests.delete("ch-live");
+    chat.pendingAuthRequests.set("普通会话", { payload: { request_id: "other" }, receivedAt: Date.now() } as never);
+    await flushPromises();
+    expect(item.find(".conv-meta").exists()).toBe(false);
+    expect(chat.conversations.find((c) => c.id === "ch-live")?.title).toBe("发布频道");
   });
 
-  it("统筹位空缺 → 诚实「待选举」——即使 conv.agent_id 投影指向存在的成员（2026-09-11 生产实案回归锁）", async () => {
+  it("旧统筹位空缺也不把 conv.agent_id 投影显示为执行者", async () => {
     // 实案形态：ensure_channel 投影回落 joined_at 最早成员（ag1 写手存在），
     // 但项目无 role='coordinator' 成员（未选举）——旧实现读 conv.agent_id
     // 会谎报「统筹 · 写手」
@@ -105,11 +130,11 @@ describe("Sidebar 频道区块", () => {
     useProjectStore().list = [proj([{ agent_id: "ag1", role: "member" }, { agent_id: "ag9", role: "member" }])];
     project.activeProjectId = "p1";
     await flushPromises();
-    expect(w.find(".channel-block .conv-agent-name").text()).toBe("统筹 · 待选举");
+    expect(w.find(".channel-block .conv-agent-name").exists()).toBe(false);
     expect(w.find(".channel-block .conv-agent-avatar").exists()).toBe(false);
   });
 
-  it("统筹位落定事件 → 刷新项目列表，「待选举」回正为统筹者名", async () => {
+  it("旧统筹位事件可刷新成员数据，但不恢复旧角色展示", async () => {
     // 初始无统筹者（项目成员全 member）
     const w = await mountSidebar();
     const chat = useChatStore();
@@ -118,7 +143,7 @@ describe("Sidebar 频道区块", () => {
     useProjectStore().list = [proj([{ agent_id: "ag1", role: "member" }])];
     project.activeProjectId = "p1";
     await flushPromises();
-    expect(w.find(".channel-block .conv-agent-name").text()).toBe("统筹 · 待选举");
+    expect(w.find(".channel-block .conv-agent-name").exists()).toBe(false);
 
     // 选举完成：channel_coordinator 事件广播；刷新后的项目带 coordinator
     mockInvoke.mockImplementation(async (cmd: string) => {
@@ -134,7 +159,7 @@ describe("Sidebar 频道区块", () => {
     await flushPromises();
 
     expect(mockInvoke.mock.calls.some((c) => c[0] === "list_projects")).toBe(true);
-    expect(w.find(".channel-block .conv-agent-name").text()).toBe("统筹 · 前统筹");
+    expect(w.find(".channel-block .conv-agent-name").exists()).toBe(false);
     // 其它 kind 不触发刷新
     mockInvoke.mockClear();
     onEvent({ payload: { conversation_id: "ch-live", kind: "turn_ended" } } as never);
@@ -142,7 +167,7 @@ describe("Sidebar 频道区块", () => {
     expect(mockInvoke.mock.calls.some((c) => c[0] === "list_projects")).toBe(false);
   });
 
-  it("未开启 → 「开启频道」懒建：ensure_channel → 选中返回的频道", async () => {
+  it("未开启 → 「开启项目协作」懒建：ensure_channel → 选中返回的频道", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "ensure_channel") {
         return {
@@ -161,7 +186,7 @@ describe("Sidebar 频道区块", () => {
 
     const openBtn = w.find(".channel-open");
     expect(openBtn.exists()).toBe(true);
-    expect(openBtn.find(".conv-name").text()).toBe("开启频道");
+    expect(openBtn.find(".conv-name").text()).toBe("开启项目协作");
 
     await openBtn.trigger("click");
     await flushPromises();
@@ -199,8 +224,10 @@ describe("Sidebar 频道区块", () => {
 
     const archived = w.findAll(".sidebar-top .channel-item");
     expect(archived.length).toBe(1);
-    expect(archived[0].find(".conv-name").text()).toBe("已删项目的频道");
+    expect(archived[0].find(".conv-name").text()).toBe("已删项目的频道 · 项目协作");
     expect(archived[0].find(".channel-archived-tag").text()).toBe("已归档");
+    expect(archived[0].find(".conv-time").exists()).toBe(false);
+    expect(archived[0].attributes("title")).toContain("最近更新：");
 
     await archived[0].trigger("click");
     await flushPromises();

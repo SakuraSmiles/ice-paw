@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::db::models::{ConversationRow, NewConversation};
 use crate::error::{AppError, AppResult};
@@ -35,11 +35,20 @@ pub async fn list_by_agent(pool: &SqlitePool, agent_id: &str) -> AppResult<Vec<C
 
 /// 取一条
 pub async fn get_by_id(pool: &SqlitePool, id: &str) -> AppResult<ConversationRow> {
+    let mut connection = pool.acquire().await?;
+    get_by_id_on(&mut connection, id).await
+}
+
+/// 复用调用方连接，供需要原子读写的 repo 事务使用。
+pub(super) async fn get_by_id_on(
+    connection: &mut SqliteConnection,
+    id: &str,
+) -> AppResult<ConversationRow> {
     let row = sqlx::query_as::<_, ConversationRow>(&format!(
         "SELECT {CONV_COLS} FROM conversations WHERE id = ?"
     ))
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await?
     .ok_or_else(|| AppError::NotFound {
         resource: "conversation",
@@ -54,6 +63,16 @@ pub async fn get_by_id(pool: &SqlitePool, id: &str) -> AppResult<ConversationRow
 /// initiator_type 从 initiator_agent_id 推导（Some → 'agent'），避免调用方双写字段。
 pub async fn create(
     pool: &SqlitePool,
+    id: &str,
+    new_conv: &NewConversation,
+) -> AppResult<ConversationRow> {
+    let mut connection = pool.acquire().await?;
+    create_on(&mut connection, id, new_conv).await
+}
+
+/// 创建与读回共用调用方连接，不在外层事务中重新获取 pool 连接。
+pub(super) async fn create_on(
+    connection: &mut SqliteConnection,
     id: &str,
     new_conv: &NewConversation,
 ) -> AppResult<ConversationRow> {
@@ -77,10 +96,10 @@ pub async fn create(
     .bind(&new_conv.initiator_agent_id)
     .bind(&new_conv.parent_conversation_id)
     .bind(new_conv.auto_approve.unwrap_or(0))
-    .execute(pool)
+    .execute(&mut *connection)
     .await?;
 
-    get_by_id(pool, id).await
+    get_by_id_on(connection, id).await
 }
 
 /// 会话级全自动开关（migration 58）。
@@ -106,7 +125,10 @@ pub async fn set_auto_approve(pool: &SqlitePool, id: &str, on: bool) -> AppResul
 /// 出去的子 agent，父后来才开 → 子会话不回补 → 仍弹审批（用户实案「子 agent
 /// 有时还需要确认」）。开关时级联既有子会话（含已完成的——列值只影响未来
 /// 回合，回写无害）。
-pub async fn list_delegation_children(pool: &SqlitePool, parent_id: &str) -> AppResult<Vec<String>> {
+pub async fn list_delegation_children(
+    pool: &SqlitePool,
+    parent_id: &str,
+) -> AppResult<Vec<String>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM conversations WHERE parent_conversation_id = ? AND kind = 'delegation'",
     )
@@ -307,24 +329,24 @@ pub async fn archived_channel_for_project(
 /// 幂等确保项目频道存在（不存在则创建）。并发竞态由
 /// `idx_channel_per_project` 唯一索引兜底：INSERT 撞约束时重查即得既有频道。
 ///
-/// `agent_id` = 统筹者（调用方解析：现任若在任、否则 joined_at 最早成员）；
+/// `agent_id` 仅为 FK 占位（调用方取 joined_at 最早成员），不授予统筹角色；
 /// 零成员会话由调用方拒绝（repo 层不做成员解析——那是引擎的职责域）。
 pub async fn ensure_channel(
     pool: &SqlitePool,
     project_id: &str,
     title: &str,
-    coordinator_agent_id: &str,
+    projection_agent_id: &str,
 ) -> AppResult<ConversationRow> {
     if let Some(existing) = active_channel_for_project(pool, project_id).await? {
-        return Ok(existing);
+        return upgrade_existing_channel(pool, existing).await;
     }
     let id = uuid::Uuid::new_v4().to_string();
     let insert = sqlx::query(
-        "INSERT INTO conversations (id, agent_id, title, project_id, kind) \
-         VALUES (?, ?, ?, ?, 'channel')",
+        "INSERT INTO conversations (id, agent_id, title, project_id, kind, router_mode) \
+         VALUES (?, ?, ?, ?, 'channel', 1)",
     )
     .bind(&id)
-    .bind(coordinator_agent_id)
+    .bind(projection_agent_id)
     .bind(title)
     .bind(project_id)
     .execute(pool)
@@ -332,10 +354,31 @@ pub async fn ensure_channel(
     match insert {
         Ok(_) => {}
         // 撞唯一索引（并发 ensure）：另一路已建，重查返回
-        Err(e) if is_unique_violation(&e) => {}
+        Err(e) if is_unique_violation(&e) => {
+            let existing = active_channel_for_project(pool, project_id)
+                .await?
+                .ok_or_else(|| AppError::from(e))?;
+            return upgrade_existing_channel(pool, existing).await;
+        }
         Err(e) => return Err(e.into()),
     }
     get_by_id(pool, &id).await
+}
+
+/// Runtime defense for old/imported channels. The migration helper records the
+/// old-history boundary and flips the projection in the same write transaction.
+async fn upgrade_existing_channel(
+    pool: &SqlitePool,
+    existing: ConversationRow,
+) -> AppResult<ConversationRow> {
+    if existing.router_mode != 0 {
+        return Ok(existing);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::db::channel_router_migration::upgrade_channel_on(&mut tx, &existing.id).await?;
+    let upgraded = get_by_id_on(&mut tx, &existing.id).await?;
+    tx.commit().await?;
+    Ok(upgraded)
 }
 
 /// sqlite 唯一约束违反判定。走消息匹配而非 code()：ensure_channel 撞约束的
@@ -402,7 +445,6 @@ pub async fn set_conversation_agent(
     Ok(())
 }
 
-
 // =========================================================================
 // 单测
 // =========================================================================
@@ -423,7 +465,10 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("./src/db/migrations").run(&pool).await.unwrap();
+        sqlx::migrate!("./src/db/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
         pool
     }
 

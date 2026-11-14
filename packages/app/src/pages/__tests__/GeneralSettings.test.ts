@@ -54,10 +54,10 @@ async function mountPage() {
   return w;
 }
 
-/** 三分区按序返回 [本地环境, 视觉读取, 语义检索] */
+/** 四分区按序返回 [本地环境, 视觉读取, 语义检索, 默认 Router 模型] */
 function cards(w: ReturnType<typeof mount>) {
   const list = w.findAll("section.ds-section");
-  expect(list).toHaveLength(3);
+  expect(list).toHaveLength(4);
   return list;
 }
 

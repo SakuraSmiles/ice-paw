@@ -167,12 +167,11 @@ impl AgentRow {
     }
 
     /// 仅从托管 config_dir 读取 agent.yaml，不回退到任务工作目录。
-    /// 文件不存在或解析失败静默返回 None（向后兼容）。
-    pub fn load_file_config(&self) -> Option<AgentFileConfig> {
-        let dir = self.config_dir.as_ref()?;
-        let yaml_path = std::path::Path::new(dir).join("agent.yaml");
-        let content = std::fs::read_to_string(yaml_path).ok()?;
-        serde_yaml::from_str(&content).ok()
+    /// 文件缺席仍兼容 DB-only；读取/解析失败必须由调用方明确处理。
+    pub async fn load_file_config(
+        &self,
+    ) -> Result<Option<AgentFileConfig>, super::agent_file::AgentConfigIssue> {
+        super::agent_file::load(self.config_dir.as_deref()).await
     }
 }
 
@@ -330,6 +329,8 @@ pub struct Agent {
     /// Phase 3: 是否从 agent.yaml 读取了部分配置
     #[serde(default)]
     pub config_from_file: bool,
+    /// 列表仍可浏览与修复；有错误时数据库快照不代表有效运行配置。
+    pub config_issue: Option<super::agent_file::AgentConfigIssue>,
     /// 生命周期标记（migration 61）：standard / router / ephemeral。
     /// 前端消费纪律：**列表/选择器一律走 agent store 的 visibleAgents**（过滤
     /// ephemeral/router）；getById 名字解析允许全量（委派卡/台账要能显示 worker 名）。
@@ -342,22 +343,22 @@ pub struct Agent {
 
 impl Agent {
     /// 从 AgentRow 转换，并尝试读取 config_dir 下的 agent.yaml 合并配置。
-    /// 文件不存在或解析失败时静默回退到 DB 原始值。
-    pub fn from_row_with_file_config(row: AgentRow) -> Self {
+    /// 配置出错时附带明确状态，不因单个 Agent 故障破坏整份列表。
+    pub async fn from_row_with_file_config(row: AgentRow) -> Self {
+        let file_config = row.load_file_config().await;
         let mut agent = Agent::from(row);
-        if let Some(file_cfg) = agent.load_file_config() {
-            file_cfg.apply_to(&mut agent);
-            agent.config_from_file = true;
+        match file_config {
+            Ok(Some(file_cfg)) => {
+                file_cfg.apply_to(&mut agent);
+                agent.config_from_file = true;
+            }
+            Ok(None) => {}
+            Err(issue) => {
+                issue.log(&agent.id);
+                agent.config_issue = Some(issue);
+            }
         }
         agent
-    }
-
-    /// 仅从后端登记的 config_dir 读取 agent.yaml。
-    fn load_file_config(&self) -> Option<AgentFileConfig> {
-        let dir = self.config_dir.as_ref()?;
-        let yaml_path = std::path::Path::new(dir).join("agent.yaml");
-        let content = std::fs::read_to_string(yaml_path).ok()?;
-        serde_yaml::from_str(&content).ok()
     }
 }
 
@@ -371,6 +372,7 @@ impl From<AgentRow> for Agent {
             workspace_path: row.workspace_path.clone(),
             config_dir: row.config_dir.clone(),
             config_from_file: false,
+            config_issue: None,
             id: row.id,
             name: row.name,
             provider: row.provider,
@@ -1142,6 +1144,9 @@ pub struct UserPreferences {
     pub vision_profile_ids: Option<Vec<String>>,
     /// 语义检索引用（ModelProfile id）。`Some` = 权威；`None` = 回落 embedding 四键。
     pub embedding_profile_id: Option<String>,
+    /// 项目协作 Router 默认模型引用；None 时继承发起 Agent/项目成员。
+    #[serde(default)]
+    pub router_model_profile_id: Option<String>,
 }
 
 /// 视觉读取配置的一个条目（主模型或降级模型）。见 `vision.rs` 的解析与顺序重试。
@@ -1429,6 +1434,8 @@ pub struct ScheduledTaskUpdate {
     pub schedule_data: Option<String>,
     pub prompt: Option<String>,
     pub miss_policy: Option<String>,
+    /// 缺席 = 保持，null = 清除，字符串 = 设置。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub deliver_to_conv_id: Option<Option<String>>,
     pub preauth: Option<String>,
     pub enabled: Option<i32>,

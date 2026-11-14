@@ -71,4 +71,27 @@ describe("ChatInput Steer 衔接态", () => {
     expect(w.find(".input-hint").text()).toContain("Enter 发送");
     expect(w.find(".input-wrapper").classes()).not.toContain("is-sending");
   });
+
+  it("配置阻塞只把插话等待改成静态提示，保留已保存的排队消息", async () => {
+    const chat = useChatStore();
+    chat.activeConvId = "c1";
+    chat.messages = [msg("m1", "user", "已保存的插话")];
+    chat.queuedSteerIds = new Set(["m1"]);
+    chat.setConvError("c1", "消息已保存，请修复配置后发送继续。", "agent.config", "a1");
+    const w = mount(ChatInput);
+    expect(w.find(".input-hint").text()).toBe("配置修复后可继续处理插话");
+    expect(w.find(".input-hint .spin").exists()).toBe(false);
+    expect(w.find(".input-wrapper").classes()).not.toContain("is-sending");
+    expect(chat.queuedSteerIds.has("m1")).toBe(true);
+    expect(chat.messages[0].content).toBe("已保存的插话");
+    chat.setConvError("c2", "其他会话配置不可用", "agent.config", "a2");
+    chat.clearConvError();
+    await nextTick();
+    expect(chat.lastError).toBeNull();
+    expect(w.find(".input-hint").text()).toBe("配置修复后可继续处理插话");
+    expect(w.find(".input-hint .spin").exists()).toBe(false);
+    expect(w.find(".input-wrapper").classes()).not.toContain("is-sending");
+    expect(chat.queuedSteerIds.has("m1")).toBe(true);
+    w.unmount();
+  });
 });

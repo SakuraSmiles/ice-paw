@@ -109,4 +109,26 @@ describe("ProjectTimeline 跨会话合并", () => {
     await flushPromises();
     expect(w.find(".pt-empty").text()).toContain("还没有事件");
   });
+
+  it("右侧项目检查器的真实把手用左键增宽，Home/Enter 不改变选中行", async () => {
+    localStorage.removeItem("icepaw-panel-traj-inspector");
+    const w = mount(ProjectTimeline, {
+      props: { projectId: "p1" },
+      global: { stubs: { TrajectoryInspector: true } },
+    });
+    await flushPromises();
+    await w.findAll(".trow-event")[0].trigger("click");
+    const handle = w.get('[role="separator"]');
+    expect(handle.attributes("aria-label")).toBe("调整项目轨迹检查器宽度");
+    await handle.trigger("keydown", { key: "ArrowLeft" });
+    expect(handle.attributes("aria-valuenow")).toBe("428");
+    expect(w.find("trajectory-inspector-stub").attributes("style")).toContain("width: 428px");
+    await handle.trigger("keydown", { key: "Home" });
+    expect(handle.attributes("aria-valuenow")).toBe("300");
+    await handle.trigger("keydown", { key: "Enter" });
+    expect(handle.attributes("aria-valuenow")).toBe("420");
+    expect(localStorage.getItem("icepaw-panel-traj-inspector")).toBeNull();
+    expect(w.findAll(".trow-event.selected")).toHaveLength(1);
+    w.unmount();
+  });
 });

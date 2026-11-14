@@ -19,6 +19,7 @@ import { ref } from "vue";
 import { bridge } from "../api/bridge";
 import { formatDateLabel } from "../utils/time";
 import { shortCode } from "../utils/refs";
+import { nextRouterTurnStatus, routerDecisionSummary, routerModelCallSummary, type RouterTurnStatus } from "../utils/routerDecision";
 import { createEarlierPagination } from "./earlierPagination";
 import type {
   AssistantMessagePayload,
@@ -116,7 +117,12 @@ const EV_KIND_TO_FILTER: Record<string, FilterKey> = {
   cross_session_message_settled: "cross_session",
   channel_election: "channel",
   channel_coordinator: "channel",
+  channel_router_migrated: "channel",
   channel_mention: "channel",
+  router_decision: "channel",
+  router_attachment_access: "channel",
+  router_request_submitted: "channel",
+  router_model_call: "channel",
   worker_spawned: "worker",
   worker_lifecycle: "worker",
   attachment_stored: "attachment_stored",
@@ -174,7 +180,7 @@ export function saveHiddenKinds(hidden: ReadonlySet<FilterKey>): void {
 /** 轮外段标记：不是对话轮的事件组——不占轮号、标签特殊化、无终止徽与「N 条回复」统计。
  *  仅剩跨会话来件（cross:）与统筹位变更两类轮外事实；频道链（chain:/election:）
  *  已归父进轮内（⑯：logicalTurnKey 剥前缀——接力/选举是轮内日志） */
-type SpecialTurn = "cross" | "coordinator";
+type SpecialTurn = "cross" | "coordinator" | "channel-migration";
 
 /** turn 分割头（较粗分割线 + 摘要：轮次号 · 终止原因 · 耗时 · 用量；点击折叠/展开） */
 export interface TurnHeaderRow {
@@ -190,6 +196,8 @@ export interface TurnHeaderRow {
    * 进轮内（⑯ logicalTurnKey 剥前缀——接力/选举是轮内日志，不单独成段）。
    */
   special: SpecialTurn | null;
+  /** 旧版频道事实只作历史读取；缺少结束事实时不能表现为当前仍在执行。 */
+  legacyChannelHistory?: boolean;
   seq: number;
   createdAt: string;
   collapsed: boolean;
@@ -204,6 +212,8 @@ export interface TurnHeaderRow {
   /** 与上一 turn 跨天时显示的日期标签（本地 MM-DD） */
   dateLabel: string | null;
   ended: TurnEndedPayload | null;
+  /** Router 全流程事实，独立于模型 turn_ended；普通回合为 null。 */
+  router?: RouterTurnStatus | null;
   context: TurnContextPayload | null;
   /** 上下文组成（③ 可观测化 context_breakdown 折头；null = 该回合无 usage
    *  （provider 间歇不回）或 0.7 批③前的旧回合——检查器对缺失不渲染该区） */
@@ -298,6 +308,7 @@ export function specialTurnOf(tk: string | null): SpecialTurn | null {
  */
 export function specialOfEvent(ev: Pick<SessionEvent, "kind" | "turn_id">): SpecialTurn | null {
   if (ev.turn_id == null && ev.kind === "channel_coordinator") return "coordinator";
+  if (ev.kind === "channel_router_migrated") return "channel-migration";
   return specialTurnOf(ev.turn_id);
 }
 
@@ -474,6 +485,23 @@ function summarizeEvent(ev: SessionEvent): { kind: RowKind; summary: string; isE
         isContinuation: false,
       };
     }
+    case "router_model_call": {
+      const p = ev.payload;
+      return { kind: "cross", summary: routerModelCallSummary(p), isError: p.status === "failed", durationMs: p.duration_ms,
+        tokens: p.phase === "finished" && p.usage ? p.usage.prompt_tokens + p.usage.completion_tokens : null,
+        thinkingDerived: false, isThinking: false, isContinuation: false };
+    }
+    case "router_request_submitted": {
+      const p = ev.payload;
+      return { kind: "cross", summary: `协作任务转交：会话 #${shortCode(p.origin_conversation_id)} → 项目协作 #${shortCode(p.channel_conversation_id)}`, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
+    }
+    case "router_attachment_access": {
+      return { kind: "cross", summary: `获准读取 ${ev.payload.source_message_ids.length} 条来源消息的附件`, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
+    }
+    case "router_decision": {
+      const p = ev.payload;
+      return { kind: "cross", summary: routerDecisionSummary(p), isError: p.phase === "failed" || p.action === "error", durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
+    }
     case "channel_mention": {
       const p = ev.payload as ChannelMentionPayload;
       // 纯函数无 agent 名解析——成员以短码示（检查器有完整 payload）
@@ -504,7 +532,7 @@ function summarizeEvent(ev: SessionEvent): { kind: RowKind; summary: string; isE
           ? `当选统筹者：${tag(p.result.winner_agent_id)}`
           : "全员弃权，统筹位空缺";
       }
-      return { kind: "cross", summary, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
+      return { kind: "cross", summary: `旧版历史 · ${summary}`, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
     }
     case "channel_coordinator": {
       const p = ev.payload as ChannelCoordinatorPayload;
@@ -517,8 +545,10 @@ function summarizeEvent(ev: SessionEvent): { kind: RowKind; summary: string; isE
       };
       const label = ACTION_LABELS[p.action] ?? p.action;
       const who = p.agent_id ? tag(p.agent_id) : "空缺";
-      return { kind: "cross", summary: `${who} ${label}`, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
+      return { kind: "cross", summary: `旧版历史 · ${who} ${label}`, isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
     }
+    case "channel_router_migrated":
+      return { kind: "cross", summary: "旧频道已升级为 Router；历史消息保留，之前未完成的任务可引用后重新发送继续", isError: false, durationMs: null, tokens: null, thinkingDerived: false, isThinking: false, isContinuation: false };
     case "worker_spawned": {
       const p = ev.payload as WorkerSpawnedPayload;
       return {
@@ -645,6 +675,8 @@ export function buildRows(events: SessionEvent[], opts: BuildRowsOptions): Traje
       toolCount: number;
       errorCount: number;
       ended: TurnEndedPayload | null;
+      router: RouterTurnStatus | null;
+      legacyChannelHistory: boolean;
       context: TurnContextPayload | null;
       breakdown: ContextBreakdownPayload | null;
       firstSeq: number;
@@ -655,13 +687,13 @@ export function buildRows(events: SessionEvent[], opts: BuildRowsOptions): Traje
   >();
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
-    const tk = logicalTurnKey(ev.turn_id) ?? NULL_TURN;
+    const tk = ev.kind === "channel_router_migrated" ? `migration:${ev.session_id}:${ev.seq}` : logicalTurnKey(ev.turn_id) ?? NULL_TURN;
     if (ev.kind === "assistant_message") {
       lastIndexOf.set(`${tk}|${ev.message_id ?? `__seq${ev.seq}`}`, i);
     }
     let st = turnStats.get(tk);
     if (!st) {
-      st = { roundIds: new Set(), toolCount: 0, errorCount: 0, ended: null, context: null, breakdown: null, firstSeq: ev.seq, createdAt: ev.created_at, firstAtMs: Number.NaN, lastAtMs: Number.NaN };
+      st = { roundIds: new Set(), toolCount: 0, errorCount: 0, ended: null, router: null, legacyChannelHistory: false, context: null, breakdown: null, firstSeq: ev.seq, createdAt: ev.created_at, firstAtMs: Number.NaN, lastAtMs: Number.NaN };
       turnStats.set(tk, st);
     }
     const tMs = Date.parse(ev.created_at);
@@ -673,6 +705,8 @@ export function buildRows(events: SessionEvent[], opts: BuildRowsOptions): Traje
     else if (ev.kind === "tool_execution") st.toolCount += 1;
     else if (ev.kind === "message_error") st.errorCount += 1;
     else if (ev.kind === "turn_ended") st.ended = ev.payload as TurnEndedPayload;
+    else if (ev.kind === "router_decision") st.router = nextRouterTurnStatus(st.router, ev.payload);
+    else if (ev.kind === "channel_election" || ev.kind === "channel_coordinator") st.legacyChannelHistory = true;
     else if (ev.kind === "turn_context") st.context = ev.payload as TurnContextPayload;
     else if (ev.kind === "context_breakdown") st.breakdown = ev.payload as ContextBreakdownPayload;
   }
@@ -703,7 +737,7 @@ export function buildRows(events: SessionEvent[], opts: BuildRowsOptions): Traje
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
-    const tk = logicalTurnKey(ev.turn_id) ?? NULL_TURN;
+    const tk = ev.kind === "channel_router_migrated" ? `migration:${ev.session_id}:${ev.seq}` : logicalTurnKey(ev.turn_id) ?? NULL_TURN;
 
     if (tk !== currentTurnKey) {
       flushTurn();
@@ -751,6 +785,8 @@ export function buildRows(events: SessionEvent[], opts: BuildRowsOptions): Traje
             : null,
         dateLabel,
         ended: st.ended,
+        router: st.router,
+        legacyChannelHistory: st.legacyChannelHistory,
         context: st.context,
         breakdown: st.breakdown,
       };

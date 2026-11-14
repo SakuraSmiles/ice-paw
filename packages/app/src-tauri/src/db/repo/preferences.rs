@@ -33,6 +33,7 @@ const KNOWN_KEYS: &[&str] = &[
     "vision_config",
     "vision_profile_ids",
     "embedding_profile_id",
+    "router_model_profile_id",
 ];
 
 /// 系统默认工作空间根路径（安装即用，自动创建）

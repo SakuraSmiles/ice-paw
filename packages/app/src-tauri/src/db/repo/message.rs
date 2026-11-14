@@ -574,16 +574,35 @@ pub async fn list_all_by_rowid(
     pool: &SqlitePool,
     conversation_id: &str,
 ) -> AppResult<Vec<MessageRow>> {
-    let mut rows = sqlx::query_as::<_, MessageRow>(
+    let mut connection = pool.acquire().await?;
+    let mut rows = read_all_by_rowid_on(&mut connection, conversation_id).await?;
+    drop(connection);
+    hydrate_rows(&mut rows).await;
+    Ok(rows)
+}
+
+pub(crate) async fn list_all_by_rowid_on(
+    connection: &mut sqlx::SqliteConnection,
+    conversation_id: &str,
+) -> AppResult<Vec<MessageRow>> {
+    let mut rows = read_all_by_rowid_on(connection, conversation_id).await?;
+    hydrate_rows(&mut rows).await;
+    Ok(rows)
+}
+
+async fn read_all_by_rowid_on(
+    connection: &mut sqlx::SqliteConnection,
+    conversation_id: &str,
+) -> AppResult<Vec<MessageRow>> {
+    let rows = sqlx::query_as::<_, MessageRow>(
         "SELECT id, conversation_id, role, content, content_blocks, token_count, error, created_at, rowid, summary_id, model, incoming_source, sender_agent_id
            FROM messages
           WHERE conversation_id = ?
           ORDER BY rowid ASC",
     )
     .bind(conversation_id)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
-    hydrate_rows(&mut rows).await;
     Ok(rows)
 }
 

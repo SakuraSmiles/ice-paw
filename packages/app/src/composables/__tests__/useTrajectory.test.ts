@@ -39,7 +39,7 @@ function ev(kind: SessionEvent["kind"], payload: unknown, opts: { turnId?: strin
     message_id: opts.messageId ?? null,
     payload: payload as never,
     created_at: `2026-08-14T10:00:${String(seq % 60).padStart(2, "0")}Z`,
-  };
+  } as SessionEvent;
 }
 
 function ctx() {
@@ -583,8 +583,8 @@ describe("类型筛选模型（FilterKey / 预设 / 计数 / 持久化）", () =
     // 广播接令 ≠ 点名（from 空由 broadcast 分野）；广播拦截态同理
     expect(evs[2].summary).toBe(`广播 · ${tag("ag1")} 接令（第 1 跳 · 余 0）`);
     expect(evs[3].summary).toBe(`广播接令被拦（coordinator_failed）：${tag("ag2")}`);
-    expect(evs[4].summary).toBe(`当选统筹者：${tag("ag2")}`);
-    expect(evs[5].summary).toBe(`${tag("ag2")} 统筹故障换帅至`);
+    expect(evs[4].summary).toBe(`旧版历史 · 当选统筹者：${tag("ag2")}`);
+    expect(evs[5].summary).toBe(`旧版历史 · ${tag("ag2")} 统筹故障换帅至`);
     // 计数走 channel 键（EV_KIND_TO_FILTER 三 kind 同键）
     const c = countByFilterKey([
       ev("channel_mention", { from_agent_id: "ag1", to_agent_id: "ag2", hop_index: 1, chain_remaining: 0, blocked_reason: null }),

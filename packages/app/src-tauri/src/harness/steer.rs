@@ -229,7 +229,18 @@ async fn run_steer_turn(
 ) -> AppResult<SteerTurnOutcome> {
     // --- 预检：会话 agent 凭据 + provider（失败留流，下次触发源接手）---
     let agent_cmd = app.state::<Arc<dyn AgentCmd>>().inner().clone();
-    let creds = agent_cmd.get_with_credentials(&conv.agent_id).await?;
+    let creds = agent_cmd
+        .get_with_credentials(&conv.agent_id)
+        .await
+        .inspect_err(|error| {
+            super::config_failure::notify_config_blocked(
+                app,
+                &conv.id,
+                &conv.agent_id,
+                error,
+                "消息已保存；本次续跑未开始。修复配置后发送“继续”或新消息即可继续处理，无需重复发送原消息。",
+            );
+        })?;
     let llm_provider = provider::create_provider(
         &creds.agent.provider,
         &creds.agent.model,

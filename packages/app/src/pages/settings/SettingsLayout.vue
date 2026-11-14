@@ -4,6 +4,8 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 import { useRouter, useRoute } from "vue-router";
 import { Clock } from "@lucide/vue";
+import ErrorBanner from "../../components/common/ErrorBanner.vue";
+import { reportNavigation } from "../../utils/navigationDiagnostics";
 
 const router = useRouter();
 const route = useRoute();
@@ -24,169 +26,78 @@ const activeCategory = computed(() => {
   return seg;
 });
 
-/* ===== 阴刻选中态 + 滑动切换动画 =====
-   点击切换三段：阴刻收缩成侧边线（右→左，原内容淡出）→ 侧边线滑动到目标项
-   （纯色）→ 侧边线展开成阴刻（左→右，新内容淡入）。淡出/淡入耗时一致（200ms）。
-   首次进入（从设置外切进来）只做「展开」后半段，无滑动段——语义统一。 */
-
+// 路由决定选中项，动画只跟随几何变化；任何动画/模块加载都不锁菜单。
 const navEl = ref<HTMLElement | null>(null);
-
-// 视觉激活项（滞后于路由；收缩/滑动期为 null，控制阴刻态文字/图标反色）
-const settledKey = ref<string | null>(null);
-
-// 指示条几何：绝对定位在 nav 内；width 在「侧边线 2px ↔ 阴刻 100%」间过渡
-const indicator = reactive({ top: 0, height: 0, width: "2px" });
+const indicator = reactive({ top: 0, height: 0, width: "0px" });
 const indicatorStyle = computed(() => ({
-  top: `${indicator.top}px`,
-  height: `${indicator.height}px`,
-  width: indicator.width,
+  top: `${indicator.top}px`, height: `${indicator.height}px`, width: indicator.width,
 }));
+const navigationError = ref(false);
+let failedKey: string | undefined;
+let active = true;
+let navigation = 0;
+let resizeObserver: ResizeObserver | undefined;
 
-// 内容淡入淡出（收缩期淡出、展开期淡入）
-const contentFaded = ref(false);
-
-// 指示条宽度动效的缓动方向：收缩（阴刻→侧边线）用 ease-in 蓄力抽回、
-// 展开（侧边线→阴刻）用 spring 回弹着陆。同一元素 width 的 transition 无法按
-// 方向区分缓动，故用类切换（.is-grow 时走 spring）。
-const indicatorGrow = ref(true);
-
-const prefersReduced =
-  typeof window !== "undefined" &&
-  typeof window.matchMedia === "function" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-// 与 CSS 令牌对齐：收缩/展开 = --ip-duration-message(200ms)，滑动 = --ip-duration-modal(250ms)
-const COLLAPSE_MS = prefersReduced ? 0 : 200;
-const SLIDE_MS = prefersReduced ? 0 : 250;
-const GROW_MS = prefersReduced ? 0 : 200;
-
-let animating = false;
-let unmounted = false;
-let timer: ReturnType<typeof setTimeout> | null = null;
-
-function sleep(ms: number) {
-  return new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms);
-  });
-}
-
-function nextFrame() {
-  return new Promise<void>((resolve) => {
-    if (typeof requestAnimationFrame !== "function") {
-      resolve();
-      return;
-    }
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-  });
-}
-
-function measure(key: string): { top: number; height: number; width: number } {
+function placeBar() {
+  if (!active) return;
   const nav = navEl.value;
-  if (!nav) return { top: 0, height: 40, width: 160 };
-  const btn = nav.querySelector<HTMLElement>(`[data-nav-key="${key}"]`);
-  if (!btn) return { top: 0, height: 40, width: 160 };
+  const button = nav?.querySelector<HTMLElement>(`[data-nav-key="${activeCategory.value}"]`);
+  if (!nav || !button) return;
   const navRect = nav.getBoundingClientRect();
-  const rect = btn.getBoundingClientRect();
-  return { top: rect.top - navRect.top, height: rect.height, width: rect.width };
-}
-
-// 侧边线：定位到 key 项，宽 2px
-function placeLine(key: string) {
-  const { top, height } = measure(key);
-  indicator.top = top;
-  indicator.height = height;
-  indicator.width = "2px";
-}
-
-// 阴刻：定位到 key 项，宽 = 项实测宽（nav 的 padding-right 使 100% 会溢出右内边距，故用实测 px）
-function placeBar(key: string) {
-  const { top, height, width } = measure(key);
-  indicator.top = top;
-  indicator.height = height;
-  indicator.width = `${width}px`;
+  const rect = button.getBoundingClientRect();
+  indicator.top = rect.top - navRect.top;
+  indicator.height = rect.height;
+  indicator.width = `${rect.width}px`;
 }
 
 async function navigate(key: string) {
-  const from = settledKey.value ?? activeCategory.value;
-  if (key === from || animating) return;
-  animating = true;
-
-  // 阶段一：阴刻 → 侧边线（右→左收缩，ease-in 蓄力抽回）+ 原内容淡出
-  indicatorGrow.value = false;
-  placeLine(from);
-  settledKey.value = null;
-  contentFaded.value = true;
-  await sleep(COLLAPSE_MS);
-  if (unmounted) return;
-
-  // 阶段二：侧边线滑动到目标项（背景保持纯色）
-  placeLine(key);
-  await sleep(SLIDE_MS);
-  if (unmounted) return;
-
-  // 阶段三：切路由 + 阴刻展开（左→右，spring 回弹着陆）+ 新内容淡入
-  await router.push(`/settings/${key}`);
-  await nextTick();
-  if (unmounted) return;
-  settledKey.value = key;
-  indicatorGrow.value = true;
-  placeBar(key);
-  contentFaded.value = false;
-  await sleep(GROW_MS);
-  animating = false;
+  if (!active) return;
+  // 即使目标是当前路由也提交：它可能是在取消尚未完成的另一条导航。
+  const current = ++navigation;
+  const started = window.performance.now();
+  navigationError.value = false;
+  failedKey = undefined;
+  try {
+    await router.push(`/settings/${key}`);
+    // Vue Router 自行处理竞争与取消；视觉选中项始终来自已提交路由。
+  } catch {
+    if (!active || current !== navigation) return;
+    failedKey = key;
+    navigationError.value = true;
+    reportNavigation("settings", "route", "failed", window.performance.now() - started);
+  }
 }
 
-// 外部路由变更（如侧栏设置钮跳 /settings/general）：无滑动段，只做「展开」后半段
-async function arrive(key: string) {
-  if (animating || key === settledKey.value) return;
-  animating = true;
-  indicatorGrow.value = false;
-  placeLine(key);
-  await nextFrame();
-  settledKey.value = key;
-  indicatorGrow.value = true;
-  placeBar(key);
-  await sleep(GROW_MS);
-  animating = false;
+function retryNavigation() {
+  if (failedKey) void navigate(failedKey);
 }
 
-onMounted(async () => {
-  await nextTick();
-  const key = activeCategory.value;
-  indicatorGrow.value = true;
-  placeLine(key);
-  await nextFrame();
-  // 首次进入：从侧边线展开阴刻（无滑动、无内容淡出——页面淡入由 AppLayout 承担）
-  settledKey.value = key;
-  placeBar(key);
-});
-
-// keep-alive 重插 DOM 后补位：深链跳转（定时任务入口 / 会话标题里的 agent 名 / 各
-// CTA 按钮）走 AppLayout 的 out-in 过渡，watch→arrive 在离场期触发，此时本组件的
-// nav DOM 仍脱挂，measure() 量取到零值几何 → 阴刻底不可见、反色文字不可见（白底
-// 白字）。onActivated 在 DOM 重插后触发，此刻量取才是真实几何。首次挂载由 onMounted
-// 的 line→bar 展开动画负责，故用 deactivatedOnce 区分「从缓存重激活」与「首次挂载」，
-// 避免两路叠加出 bar→line→bar 闪烁。
-let deactivatedOnce = false;
-onDeactivated(() => {
-  deactivatedOnce = true;
+onMounted(() => {
+  placeBar();
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(placeBar);
+    if (navEl.value) resizeObserver.observe(navEl.value);
+  }
 });
 onActivated(() => {
-  if (!deactivatedOnce) return;
-  const key = activeCategory.value;
-  if (!key) return;
-  settledKey.value = key;
-  indicatorGrow.value = true;
-  placeBar(key);
+  active = true;
+  void nextTick(placeBar);
 });
-
-watch(activeCategory, (newKey) => {
-  if (animating) return;
-  void arrive(newKey);
+onDeactivated(() => {
+  active = false;
+  ++navigation;
+  navigationError.value = false;
+  failedKey = undefined;
 });
-
+watch(activeCategory, () => {
+  navigationError.value = false;
+  failedKey = undefined;
+  void nextTick(placeBar);
+}, { flush: "post" });
 onBeforeUnmount(() => {
-  unmounted = true;
-  if (timer) clearTimeout(timer);
+  active = false;
+  ++navigation;
+  resizeObserver?.disconnect();
 });
 </script>
 
@@ -203,15 +114,16 @@ onBeforeUnmount(() => {
     <!-- 下方：留白区域 -->
     <div class="settings-body">
       <!-- 左菜单（独立卡片） -->
-      <nav ref="navEl" class="settings-nav">
-        <!-- 滑动指示条：阴刻底（primary-500 纯色）与侧边线共用同一元素，
-             width 在 2px ↔ 100% 间过渡，top/height 随目标项滑动 -->
-        <span class="nav-indicator" :class="{ 'is-grow': indicatorGrow }" :style="indicatorStyle" aria-hidden="true"></span>
+      <nav ref="navEl" class="settings-nav" aria-label="设置分类">
+        <!-- 指示条以 CSS 过渡跟随选中项，不参与导航时序。 -->
+        <span class="nav-indicator" :style="indicatorStyle" aria-hidden="true"></span>
         <button
           v-for="cat in categories"
           :key="cat.key"
           :data-nav-key="cat.key"
-          :class="['nav-item', { active: settledKey === cat.key }]"
+          :class="['nav-item', { active: activeCategory === cat.key }]"
+          :aria-current="activeCategory === cat.key ? 'page' : undefined"
+          type="button"
           @click="navigate(cat.key)"
         >
           <span class="nav-icon">
@@ -256,10 +168,11 @@ onBeforeUnmount(() => {
       </nav>
 
       <!-- 右内容（融入背景） -->
-      <div class="settings-content" :class="{ 'is-faded': contentFaded }">
-        <router-view v-slot="{ Component }">
+      <div class="settings-content">
+        <ErrorBanner v-if="navigationError" title="页面未能切换" detail="导航未完成，可以重试或选择其他设置。" @retry="retryNavigation" />
+        <router-view v-slot="{ Component, route: childRoute }">
           <keep-alive>
-            <component :is="Component" />
+            <component :is="Component" :key="String(childRoute.name)" />
           </keep-alive>
         </router-view>
       </div>
@@ -335,25 +248,14 @@ onBeforeUnmount(() => {
   position: relative; /* 承载绝对定位的滑动指示条（阴刻底） */
 }
 
-/* 滑动指示条：绝对定位、z0 置于导航项之下；width 在「侧边线 2px ↔ 阴刻 100%」
-   间过渡，top/height 随目标项滑动。背景恒纯色（primary-500），移动过程不加
-   渐变/淡出。三相位缓动分化（治「太平淡」）——收缩 width 走 ease-in（蓄力
-   抽回）、滑动 top/height 走 ease-in-out（惯性滑行）、展开 width 走 spring
-   （回弹着陆）；默认态 = 收缩，.is-grow 才切 spring。 */
+/* 动画只跟随当前路由；连续点击可直接改变过渡目标。 */
 .nav-indicator {
   position: absolute;
   left: 0;
-  z-index: 0;
+  z-index: var(--ip-z-base);
   background: var(--ip-primary-500);
   border-radius: var(--ip-radius-lg);
   pointer-events: none;
-  transition:
-    top var(--ip-duration-modal) var(--ip-ease-in-out),
-    height var(--ip-duration-modal) var(--ip-ease-in-out),
-    width var(--ip-duration-message) var(--ip-ease-in);
-}
-
-.nav-indicator.is-grow {
   transition:
     top var(--ip-duration-modal) var(--ip-ease-in-out),
     height var(--ip-duration-modal) var(--ip-ease-in-out),
@@ -362,7 +264,7 @@ onBeforeUnmount(() => {
 
 .nav-item {
   position: relative;
-  z-index: 1; /* 文本压在指示条之上，背景透明让阴刻底透出 */
+  z-index: var(--ip-z-raised); /* 文本压在指示条之上，背景透明让阴刻底透出 */
   display: flex;
   align-items: center;
   gap: var(--ip-spacing-2_5);
@@ -437,15 +339,5 @@ onBeforeUnmount(() => {
   width: 100%;
   max-width: 960px;
   margin: 0 auto;
-  /* 内容淡出（收缩期）/ 淡入（展开期）共用；耗时与收缩/展开一致（200ms）。
-     退出叠加 6px 微下沉 = 「反向定稿」短动作，淡入时自下回正（所有二级页统一） */
-  transition:
-    opacity var(--ip-duration-message) var(--ip-ease-out),
-    transform var(--ip-duration-message) var(--ip-ease-out);
-}
-
-.settings-content.is-faded {
-  opacity: 0;
-  transform: translateY(6px);
 }
 </style>

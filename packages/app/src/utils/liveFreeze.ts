@@ -5,7 +5,8 @@
  * 用户切到设置页时，聊天页的 live 气泡照常每个聚合 tick 全量重解析 markdown +
  * 重建 innerHTML（隐藏渲染），是「生成中切设置页卡顿」的隐形主线程源。
  *
- * 写权在 ChatPage（onActivated/onDeactivated + visibilitychange）；读方
+ * 写权在 ChatPage：页面停用、窗口隐藏、轨迹标签三个独立原因取或，
+ * visibilitychange 不能覆盖页面停用状态；初次挂载也读取 document.hidden。读方
  * MarkdownRenderer 冻结期跳过重渲染、解冻统一补一次。回退安全：默认 false
  * （不冻结），ChatPage 未挂载时行为与旧版一致。
  */

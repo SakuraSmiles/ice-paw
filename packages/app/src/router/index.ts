@@ -4,6 +4,8 @@
 
 import { createRouter, createWebHistory } from "vue-router";
 import type { RouteRecordRaw } from "vue-router";
+import SettingsLayout from "../pages/settings/SettingsLayout.vue";
+import { settingsPage } from "./settingsPage";
 
 // 路由表
 const routes: RouteRecordRaw[] = [
@@ -53,7 +55,7 @@ const routes: RouteRecordRaw[] = [
       },
       {
         path: "settings",
-        component: () => import("../pages/settings/SettingsLayout.vue"),
+        component: SettingsLayout,
         children: [
           {
             path: "",
@@ -62,51 +64,51 @@ const routes: RouteRecordRaw[] = [
           {
             path: "general",
             name: "SettingsGeneral",
-            component: () => import("../pages/settings/GeneralSettings.vue"),
+            component: settingsPage("general", "通用设置", () => import("../pages/settings/GeneralSettings.vue")),
             meta: { title: "通用设置" },
           },
           {
             // 模型配置（ModelProfile Phase 1）：实体列表 + 视觉/语义检索引用
             path: "models",
             name: "SettingsModels",
-            component: () => import("../pages/settings/ModelSettings.vue"),
+            component: settingsPage("models", "模型", () => import("../pages/settings/ModelSettings.vue")),
             meta: { title: "模型" },
           },
           {
             path: "agents",
             name: "SettingsAgents",
-            component: () => import("../pages/settings/AgentSettings.vue"),
+            component: settingsPage("agents", "智能体", () => import("../pages/settings/AgentSettings.vue")),
             meta: { title: "智能体" },
           },
           {
             path: "mcp",
             name: "SettingsMcp",
-            component: () => import("../pages/settings/McpSettings.vue"),
+            component: settingsPage("mcp", "工具集", () => import("../pages/settings/McpSettings.vue")),
             meta: { title: "工具集" },
           },
           {
             path: "kb",
             name: "SettingsKb",
-            component: () => import("../pages/settings/KbSettings.vue"),
+            component: settingsPage("kb", "知识库", () => import("../pages/settings/KbSettings.vue")),
             meta: { title: "全局知识库" },
           },
           {
             // 定时任务（0.9.3）：到点自动跑一个完整 agent 回合——列表/表单/执行日志
             path: "tasks",
             name: "SettingsTasks",
-            component: () => import("../pages/settings/TaskSettings.vue"),
+            component: settingsPage("tasks", "定时任务", () => import("../pages/settings/TaskSettings.vue")),
             meta: { title: "定时任务" },
           },
           {
             path: "logs",
             name: "SettingsLogs",
-            component: () => import("../pages/settings/LogSettings.vue"),
+            component: settingsPage("logs", "运行日志", () => import("../pages/settings/LogSettings.vue")),
             meta: { title: "运行日志" },
           },
           {
             path: "about",
             name: "SettingsAbout",
-            component: () => import("../pages/settings/AboutSettings.vue"),
+            component: settingsPage("about", "关于", () => import("../pages/settings/AboutSettings.vue")),
             meta: { title: "关于" },
           },
         ],

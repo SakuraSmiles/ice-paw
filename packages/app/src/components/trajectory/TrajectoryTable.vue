@@ -237,7 +237,8 @@ function sessionOfHeader(turnId: string | null): { title: string; kind: string }
  *  整条链一个头一个轮号 */
 function turnLabel(row: TurnHeaderRow): string {
   if (row.special === "cross") return "跨会话来件";
-  if (row.special === "coordinator") return "统筹位变更";
+  if (row.special === "coordinator") return "旧版历史 · 统筹位变更";
+  if (row.special === "channel-migration") return "频道升级";
   return row.turnId ? `第 ${row.turnIndex + 1} 轮` : "纪元前事件";
 }
 
@@ -308,6 +309,13 @@ function splitHighlight(text: string): { text: string; hit: boolean }[] {
               class="th-term"
               :class="{ 'th-term-warn': isWarnTermination(item.row.ended.termination) }"
             >{{ termLabel(item.row.ended.termination) }}</span>
+            <span
+              v-else-if="item.row.router"
+              class="th-term"
+              :class="{ 'th-term-pending': !item.row.router.terminal, 'th-term-warn': ['blocked', 'cancelled', 'failed', 'redirected'].includes(item.row.router.state) }"
+              :title="item.row.router.decision.reason"
+            >{{ item.row.router.label }}</span>
+            <span v-else-if="item.row.legacyChannelHistory" class="th-term th-term-pending">旧版历史 · 未记录结束</span>
             <span v-else class="th-term th-term-pending">进行中</span>
           </template>
           <span class="th-right">

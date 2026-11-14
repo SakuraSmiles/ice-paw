@@ -54,12 +54,12 @@ const timeLabel = computed(() => timeAgo(props.card.createdAt));
   <div class="election-card">
     <div class="election-head">
       <Vote :size="14" class="election-head-icon" aria-hidden="true" />
-      <span class="election-head-title">统筹者选举</span>
-      <span v-if="!card.result" class="election-head-status">进行中</span>
+      <span class="election-head-title">统筹者选举 · 旧版历史</span>
+      <span v-if="!card.result" class="election-head-status">未记录结果</span>
       <span class="election-head-time" :title="card.createdAt">{{ timeLabel }}</span>
     </div>
 
-    <div v-if="voteRows.length === 0" class="election-empty">成员投票中…</div>
+    <div v-if="voteRows.length === 0" class="election-empty">未记录投票</div>
     <ul v-else class="election-votes">
       <li v-for="row in voteRows" :key="row.key" class="election-vote-row" :title="row.reason ?? undefined">
         <EntityAvatar v-if="row.voter" :name="row.voter.name" :image="row.voter.image" size="sm" />
@@ -105,7 +105,7 @@ const timeLabel = computed(() => timeAgo(props.card.createdAt));
   font-weight: 600;
   color: var(--ip-color-text-primary);
 }
-/* 进行中：主色描边小胶囊（状态上屏 L2——不是可编辑字段） */
+/* 历史未记录结果：状态上屏，不补造终态。 */
 .election-head-status {
   font-size: var(--ip-text-micro-size);
   line-height: var(--ip-text-micro-lh);

@@ -240,14 +240,18 @@ fn validate_patched(
     Ok(AgentYamlFields::from_config(&cfg))
 }
 
-/// 读取某 agent 的 yaml 预算字段。文件缺失 / 无配置目录 / 解析失败 → None
-/// （前端语义：全部默认自适应，字段区显示空）。
-async fn read_fields(config_dir: &Option<String>) -> Option<AgentYamlFields> {
-    let dir = config_dir.as_ref()?;
-    let yaml_path = std::path::Path::new(dir).join("agent.yaml");
-    let content = tokio::fs::read_to_string(yaml_path).await.ok()?;
-    let cfg: AgentFileConfig = serde_yaml::from_str(&content).ok()?;
-    Some(AgentYamlFields::from_config(&cfg))
+/// 合法缺失才表示默认配置；损坏或不可读不能伪装成全部默认。
+async fn read_fields(
+    config_dir: &Option<String>,
+    agent_id: &str,
+) -> AppResult<Option<AgentYamlFields>> {
+    let config = crate::db::agent_file::load(config_dir.as_deref())
+        .await
+        .map_err(|issue| {
+            issue.log(agent_id);
+            issue.into_app_error()
+        })?;
+    Ok(config.as_ref().map(AgentYamlFields::from_config))
 }
 
 /// 解析固定配置目录 → agent.yaml 路径并读回内容（async IO，不阻塞 tokio worker）。
@@ -293,7 +297,9 @@ pub async fn get_agent_yaml_fields(
     agent_id: String,
 ) -> AppResult<AgentYamlFields> {
     let row = cmd.inner().get(&agent_id).await?;
-    Ok(read_fields(&row.config_dir).await.unwrap_or_default())
+    Ok(read_fields(&row.config_dir, &agent_id)
+        .await?
+        .unwrap_or_default())
 }
 
 /// 设置 / 注释掉单个标量字段（预算整数族 + `temperature` 浮点族）。
@@ -868,12 +874,98 @@ pub async fn sync_agent_yaml_mirror_file(
 }
 
 // ============================================================================
-// 单元测试（纯函数层：patch 逐字节语义 + 三道安全闸）
+// 回归测试：patch 逐字节语义、写入安全闸与严格字段读取
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ConfigDir(std::path::PathBuf);
+
+    impl ConfigDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("icepaw-yaml-fields-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn config_dir(&self) -> Option<String> {
+            Some(self.0.to_string_lossy().into_owned())
+        }
+
+        fn write(&self, content: impl AsRef<[u8]>) {
+            std::fs::write(self.0.join("agent.yaml"), content).unwrap();
+        }
+    }
+
+    impl Drop for ConfigDir {
+        fn drop(&mut self) {
+            if self.0.is_absolute()
+                && self
+                    .0
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("icepaw-yaml-fields-"))
+                && self.0.canonicalize().ok().as_ref() == Some(&self.0)
+            {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_fields_preserves_default_only_for_absent_configuration() {
+        let root = ConfigDir::new();
+        assert!(read_fields(&None, "legacy").await.unwrap().is_none());
+        assert!(read_fields(&root.config_dir(), "worker")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_fields(&root.config_dir(), "worker")
+                .await
+                .unwrap()
+                .unwrap_or_default(),
+            AgentYamlFields::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_fields_rejects_invalid_yaml_without_exposing_content_then_recovers() {
+        let root = ConfigDir::new();
+        let secret = "private_yaml_value_must_not_appear";
+        root.write(format!("max_total_tokens: {secret}\n"));
+        let error = read_fields(&root.config_dir(), "broken-agent")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("agent.yaml"), "{error}");
+        assert!(!error.contains(secret), "{error}");
+
+        root.write("max_total_tokens: 8192\ntool_max_rounds: 7\nsystem_prompt: repaired\n");
+        let fields = read_fields(&root.config_dir(), "broken-agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fields.max_total_tokens, Some(8192));
+        assert_eq!(fields.tool_max_rounds, Some(7));
+        assert_eq!(fields.system_prompt.as_deref(), Some("repaired"));
+    }
+
+    #[tokio::test]
+    async fn read_fields_does_not_treat_unreadable_file_as_defaults() {
+        let root = ConfigDir::new();
+        root.write([0xff, 0xfe, 0x80]);
+        assert!(read_fields(&root.config_dir(), "encoding-error")
+            .await
+            .is_err());
+        std::fs::remove_file(root.0.join("agent.yaml")).unwrap();
+        std::fs::create_dir(root.0.join("agent.yaml")).unwrap();
+        assert!(read_fields(&root.config_dir(), "directory-error")
+            .await
+            .is_err());
+    }
 
     /// 典型用户 yaml（含中文注释 + system_prompt 块 + 两个目标键）
     fn sample_yaml() -> String {

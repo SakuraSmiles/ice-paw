@@ -29,6 +29,7 @@ import type {
   ProjectContext,
   ProjectEvent,
   ProjectOverview,
+  ProjectRouterConfig,
   ProjectTask,
   ProviderConnectionResult,
   ModelChainTestResult,
@@ -191,6 +192,14 @@ const conversations = {
 };
 
 const projects = {
+  async getRouterConfig(projectId: string): Promise<ProjectRouterConfig> {
+    try { return await invoke<ProjectRouterConfig>("get_project_router_config", { projectId }); }
+    catch (err) { throw wrapInvokeError("projects.getRouterConfig", err); }
+  },
+  async setRouterModelProfile(projectId: string, modelProfileId: string | null): Promise<ProjectRouterConfig> {
+    try { return await invoke<ProjectRouterConfig>("set_project_router_model_profile", { projectId, modelProfileId }); }
+    catch (err) { throw wrapInvokeError("projects.setRouterModelProfile", err); }
+  },
   async list(): Promise<Project[]> {
     try { return await invoke<Project[]>("list_projects"); }
     catch (err) { throw wrapInvokeError("projects.list", err); }
@@ -614,7 +623,7 @@ const tasks = {
 };
 
 const channels = {
-  /** 幂等确保项目频道存在并返回视图（侧栏「开启频道」懒建；创建不触发选举） */
+  /** 幂等确保项目频道存在并返回成员视图（侧栏「开启频道」懒建） */
   async ensure(projectId: string): Promise<import("../types").ChannelView> {
     try { return await invoke<import("../types").ChannelView>("ensure_channel", { projectId }); }
     catch (err) { throw wrapInvokeError("channels.ensure", err); }
@@ -623,21 +632,6 @@ const channels = {
   async get(projectId: string): Promise<import("../types").ChannelView> {
     try { return await invoke<import("../types").ChannelView>("get_channel", { projectId }); }
     catch (err) { throw wrapInvokeError("channels.get", err); }
-  },
-  /** 用户治理：任命（agentId）/ 罢免（null）统筹者——C5 指定档入口 */
-  async setCoordinator(conversationId: string, agentId: string | null): Promise<void> {
-    try { await invoke<void>("set_channel_coordinator", { conversationId, agentId }); }
-    catch (err) { throw wrapInvokeError("channels.setCoordinator", err); }
-  },
-  /** 一键让系统补选统筹者（指定档故障降级的推荐出口；绕过全员弃权熔断） */
-  async reelect(conversationId: string): Promise<void> {
-    try { await invoke<void>("reelect_channel_coordinator", { conversationId }); }
-    catch (err) { throw wrapInvokeError("channels.reelect", err); }
-  },
-  /** Router 试点模式开关（批 P3-1：开 = ensure router 实体 + 频道行置位） */
-  async setRouterMode(conversationId: string, on: boolean): Promise<void> {
-    try { await invoke<void>("set_channel_router_mode", { conversationId, on }); }
-    catch (err) { throw wrapInvokeError("channels.setRouterMode", err); }
   },
 };
 

@@ -4,10 +4,17 @@
 //! conversations 表惯例一致；due 判定用字符串字典序比较（同格式下等价时序）。
 
 use serde::Serialize;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
-use crate::db::models::{NewScheduledTask, ScheduledTaskRow, ScheduledTaskUpdate, TaskRunRow};
+use crate::db::models::{
+    ConversationRow, NewConversation, NewScheduledTask, ScheduledTaskRow, TaskRunRow,
+};
 use crate::error::{AppError, AppResult};
+
+use super::conversation;
+
+#[cfg(test)]
+mod tests;
 
 /// UTC 时间字符串（全 DB 惯例：UTC 存储，显示层 parseDbTime 转本地）。
 pub fn utc_now_str() -> String {
@@ -54,11 +61,100 @@ pub async fn create(
 }
 
 pub async fn get_by_id(pool: &SqlitePool, id: &str) -> AppResult<Option<ScheduledTaskRow>> {
-    let row = sqlx::query_as::<_, ScheduledTaskRow>("SELECT * FROM scheduled_tasks WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
+    let mut connection = pool.acquire().await?;
+    get_by_id_on(&mut connection, id).await
+}
+
+pub(crate) async fn get_by_id_on(
+    connection: &mut SqliteConnection,
+    id: &str,
+) -> AppResult<Option<ScheduledTaskRow>> {
+    Ok(
+        sqlx::query_as::<_, ScheduledTaskRow>("SELECT * FROM scheduled_tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(connection)
+            .await?,
+    )
+}
+
+/// 载体懒建与任务绑定必须原子化。多个触发源可以持有同一份旧快照，但
+/// BEGIN IMMEDIATE 后总是重读最新绑定；创建失败/绑定失败均不留下孤立会话。
+/// 本轮已接受的 Agent、名称及转发配置仍取 snapshot，避免执行期间混用配置。
+pub async fn ensure_target_conversation(
+    pool: &SqlitePool,
+    snapshot: &ScheduledTaskRow,
+) -> AppResult<ConversationRow> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = async {
+        let (target_conv_id,): (Option<String>,) = sqlx::query_as(
+            "SELECT target_conv_id FROM scheduled_tasks WHERE id = ?",
+        )
+        .bind(&snapshot.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound {
+            resource: "scheduled_task",
+            id: snapshot.id.clone(),
+        })?;
+        if let Some(id) = target_conv_id {
+            match conversation::get_by_id_on(&mut tx, &id).await {
+                Ok(existing) => return Ok(existing),
+                Err(AppError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        let project_id = match &snapshot.deliver_to_conv_id {
+            Some(id) => match conversation::get_by_id_on(&mut tx, id).await {
+                Ok(destination) => destination.project_id,
+                // 目标已删除时保留散落载体；实际投递仍由调度层报告失败。
+                Err(AppError::NotFound { .. }) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = conversation::create_on(
+            &mut tx,
+            &id,
+            &NewConversation {
+                agent_id: snapshot.agent_id.clone(),
+                title: Some(snapshot.name.clone()),
+                project_id,
+                kind: Some("chat".into()),
+                initiator_agent_id: None,
+                parent_conversation_id: None,
+                auto_approve: None,
+            },
+        )
         .await?;
-    Ok(row)
+        let affected = sqlx::query(
+            "UPDATE scheduled_tasks SET target_conv_id = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(&id)
+        .bind(&snapshot.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if affected != 1 {
+            return Err(AppError::Internal(
+                "定时任务载体绑定失败：任务记录未被更新".into(),
+            ));
+        }
+        Ok(created)
+    }
+    .await;
+
+    match result {
+        Ok(conversation) => {
+            tx.commit().await?;
+            Ok(conversation)
+        }
+        Err(error) => {
+            tx.rollback().await?;
+            Err(error)
+        }
+    }
 }
 
 /// 全量任务（设置页列表；按 next_run 升序，NULL 排尾）。
@@ -82,40 +178,37 @@ pub async fn due_tasks(pool: &SqlitePool, now: &str) -> AppResult<Vec<ScheduledT
     Ok(rows)
 }
 
-/// 部分更新（None = 不改）。schedule 变更后由调用方重算 next_run 一并落。
-pub async fn update(pool: &SqlitePool, upd: &ScheduledTaskUpdate) -> AppResult<()> {
+/// 已合并并校验的编辑快照。仅写配置与下次计划，保留载体、执行时间和历史。
+/// 必须由 scheduler::editing 在事务中调用，禁止拆分字段和计划的提交。
+pub(crate) async fn save_edit_on(
+    connection: &mut SqliteConnection,
+    candidate: &ScheduledTaskRow,
+) -> AppResult<()> {
     let affected = sqlx::query(
         "UPDATE scheduled_tasks SET
-            name = COALESCE(?, name),
-            agent_id = COALESCE(?, agent_id),
-            schedule_kind = COALESCE(?, schedule_kind),
-            schedule_data = COALESCE(?, schedule_data),
-            prompt = COALESCE(?, prompt),
-            miss_policy = COALESCE(?, miss_policy),
-            deliver_to_conv_id = COALESCE(?, deliver_to_conv_id),
-            preauth = COALESCE(?, preauth),
-            enabled = COALESCE(?, enabled),
+            name = ?, agent_id = ?, schedule_kind = ?, schedule_data = ?, prompt = ?,
+            miss_policy = ?, deliver_to_conv_id = ?, preauth = ?, enabled = ?, next_run = ?,
             updated_at = datetime('now')
          WHERE id = ?",
     )
-    .bind(&upd.name)
-    .bind(&upd.agent_id)
-    .bind(&upd.schedule_kind)
-    .bind(&upd.schedule_data)
-    .bind(&upd.prompt)
-    .bind(&upd.miss_policy)
-    .bind(&upd.deliver_to_conv_id)
-    .bind(&upd.preauth)
-    .bind(upd.enabled)
-    .bind(&upd.id)
-    .execute(pool)
+    .bind(&candidate.name)
+    .bind(&candidate.agent_id)
+    .bind(&candidate.schedule_kind)
+    .bind(&candidate.schedule_data)
+    .bind(&candidate.prompt)
+    .bind(&candidate.miss_policy)
+    .bind(&candidate.deliver_to_conv_id)
+    .bind(&candidate.preauth)
+    .bind(candidate.enabled)
+    .bind(&candidate.next_run)
+    .bind(&candidate.id)
+    .execute(connection)
     .await?
     .rows_affected();
-    if affected == 0 {
-        return Err(AppError::NotFound {
-            resource: "scheduled_task",
-            id: upd.id.clone(),
-        });
+    if affected != 1 {
+        return Err(AppError::Internal(
+            "任务配置未能写入，未提交本次修改".into(),
+        ));
     }
     Ok(())
 }
@@ -140,6 +233,30 @@ pub async fn schedule_next(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// 只有本轮捕获的到期计划仍有效时才推进，避免覆盖用户运行期间的新计划。
+/// `IS` 同时支持 NULL 比较；停用或已被其他触发源推进的任务返回 false。
+pub async fn schedule_next_if_current(
+    pool: &SqlitePool,
+    snapshot: &ScheduledTaskRow,
+    next_run: Option<&str>,
+    enabled: Option<i32>,
+) -> AppResult<bool> {
+    let affected = sqlx::query(
+        "UPDATE scheduled_tasks
+         SET next_run = ?, last_run_at = datetime('now'),
+             enabled = COALESCE(?, enabled), updated_at = datetime('now')
+         WHERE id = ? AND enabled = 1 AND next_run IS ?",
+    )
+    .bind(next_run)
+    .bind(enabled)
+    .bind(&snapshot.id)
+    .bind(&snapshot.next_run)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
 }
 
 /// 删除任务（执行记录随任务清；载体会话是用户数据，保留）。

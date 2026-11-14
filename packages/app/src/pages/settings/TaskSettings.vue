@@ -25,10 +25,15 @@ const projectStore = useProjectStore();
 const tasks = ref<ScheduledTaskView[]>([]);
 const loadError = ref("");
 const loading = ref(false);
+const hasLoaded = ref(false);
+let loadGeneration = 0;
 /** 展开的卡（新建卡 = "new"；互斥单开，族内惯例） */
 const expandedId = ref<string | null>(null);
 const runsCache = ref<Map<string, TaskRun[]>>(new Map());
-const justTriggered = ref(false);
+const runNowStates = ref(new Map<string, "submitting" | "submitted">());
+const runNowErrors = ref(new Map<string, string>());
+const runNowTimers = new Set<ReturnType<typeof setTimeout>>();
+let unmounted = false;
 
 const WEEKDAY_LABELS = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -50,19 +55,29 @@ const convTitle = (id: string | null) =>
   chatStore.conversations.find((c) => c.id === id)?.title ?? "（会话已删除）";
 
 async function load() {
+  const generation = ++loadGeneration;
   loading.value = true;
   loadError.value = "";
   try {
-    tasks.value = await bridge.tasks.list();
+    const nextTasks = await bridge.tasks.list();
+    if (!unmounted && generation === loadGeneration) tasks.value = nextTasks;
   } catch (e) {
-    loadError.value = msgOf(e);
+    if (!unmounted && generation === loadGeneration) loadError.value = msgOf(e);
   } finally {
-    loading.value = false;
+    if (!unmounted && generation === loadGeneration) {
+      hasLoaded.value = true;
+      loading.value = false;
+    }
   }
 }
 
 onMounted(load);
-onUnmounted(() => { if (runsPollTimer) clearInterval(runsPollTimer); });
+onUnmounted(() => {
+  unmounted = true;
+  if (runsPollTimer) clearInterval(runsPollTimer);
+  for (const timer of runNowTimers) clearTimeout(timer);
+  runNowTimers.clear();
+});
 
 /** 执行记录运行中回正：展开面板存在 running 行时 5s 轮询刷新（回合耗时
  * 远超手动触发的 3s/12s 定时刷新，无此轮询状态会钉死在「运行中」；
@@ -125,21 +140,44 @@ async function toggleEnabled(t: ScheduledTaskView) {
   }
 }
 
+/** 仅跟踪立即运行产生的延时任务，离开组件后不再刷新或创建新计时器。 */
+function afterRunNow(delay: number, action: () => void | Promise<void>) {
+  const timer = setTimeout(() => {
+    runNowTimers.delete(timer);
+    if (!unmounted) void action();
+  }, delay);
+  runNowTimers.add(timer);
+}
+
+async function refreshTaskRuns(id: string) {
+  if (unmounted) return;
+  try {
+    const runs = await bridge.tasks.runs(id, 20);
+    if (!unmounted) runsCache.value.set(id, runs);
+  } catch { /* 后续刷新重试 */ }
+}
+
 async function runNow(t: ScheduledTaskView) {
+  // 同步锁定：第二次点击可能早于 DOM 更新，不能只依赖 disabled。
+  if (runNowStates.value.has(t.id)) return;
+  runNowStates.value.set(t.id, "submitting");
+  runNowErrors.value.delete(t.id);
   try {
     await bridge.tasks.runNow(t.id);
-    justTriggered.value = true;
-    setTimeout(() => { justTriggered.value = false; }, 4000);
+    if (unmounted) return;
+    runNowStates.value.set(t.id, "submitted");
+    afterRunNow(4000, () => { runNowStates.value.delete(t.id); });
     // 执行记录异步落——稍后自动刷两次
-    setTimeout(async () => {
+    afterRunNow(3000, async () => {
       await load();
-      try { runsCache.value.set(t.id, await bridge.tasks.runs(t.id, 20)); } catch { /* 忽略 */ }
-    }, 3000);
-    setTimeout(async () => {
-      try { runsCache.value.set(t.id, await bridge.tasks.runs(t.id, 20)); } catch { /* 忽略 */ }
-    }, 12000);
+      await refreshTaskRuns(t.id);
+    });
+    afterRunNow(12000, () => refreshTaskRuns(t.id));
   } catch (e) {
-    loadError.value = msgOf(e);
+    if (!unmounted) {
+      runNowStates.value.delete(t.id);
+      runNowErrors.value.set(t.id, msgOf(e));
+    }
   }
 }
 
@@ -320,6 +358,7 @@ const deliverTargets = computed(() => chatStore.conversations);
 
 <template>
   <div class="settings-content-inner">
+    <div v-if="loading && hasLoaded" class="refresh-progress" role="progressbar" aria-label="正在刷新定时任务" />
     <div class="content-header">
       <div class="content-heading">
         <h2 class="content-title">定时任务</h2>
@@ -327,7 +366,9 @@ const deliverTargets = computed(() => chatStore.conversations);
       </div>
     </div>
 
-    <div v-if="loading" class="loading-state">加载中...</div>
+    <div v-if="loading && !hasLoaded" class="loading-skeleton" role="status" aria-label="正在加载定时任务">
+      <div v-for="n in 3" :key="n" class="skeleton-row" aria-hidden="true" />
+    </div>
     <template v-else>
       <ErrorBanner
         v-if="loadError"
@@ -569,10 +610,11 @@ const deliverTargets = computed(() => chatStore.conversations);
             </div>
 
             <ErrorBanner v-if="formError" variant="inline" title="保存失败" :detail="formError" :retry-label="null" />
+            <ErrorBanner v-if="runNowErrors.has(t.id)" variant="inline" title="发起失败" :detail="runNowErrors.get(t.id)" :retry-label="null" />
             <div class="row-actions">
               <!-- 治理动作（左） -->
               <div class="action-btns">
-                <button class="btn" :disabled="justTriggered" @click="runNow(t)">{{ justTriggered ? "已发起…" : "立即运行" }}</button>
+                <button class="btn" :disabled="runNowStates.has(t.id)" @click="runNow(t)">{{ runNowStates.get(t.id) === "submitting" ? "发起中…" : runNowStates.get(t.id) === "submitted" ? "已发起…" : "立即运行" }}</button>
                 <button class="btn" @click="toggleEnabled(t)">{{ t.enabled ? "停用" : "启用" }}</button>
                 <button
                   :class="['btn', { 'delete-confirm-btn': armedDelete === t.id }]"
@@ -598,6 +640,7 @@ const deliverTargets = computed(() => chatStore.conversations);
 <style scoped>
 /* ===== 页面布局（族内同款） ===== */
 .settings-content-inner {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -642,13 +685,46 @@ const deliverTargets = computed(() => chatStore.conversations);
   letter-spacing: 0.2em;
   color: var(--ip-accent-dsh);
 }
-.loading-state {
-  flex: 1;
+.loading-skeleton {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ip-color-text-tertiary);
-  font-size: var(--ip-text-body-sm-size);
+  flex-direction: column;
+  gap: var(--ip-spacing-3);
+  padding: var(--ip-spacing-5) var(--ip-spacing-7);
+}
+.skeleton-row {
+  height: var(--ip-spacing-16);
+  border-radius: var(--ip-radius-lg);
+  background: linear-gradient(90deg, var(--ip-color-bg-tertiary) 25%, var(--ip-color-bg-secondary) 50%, var(--ip-color-bg-tertiary) 75%);
+  background-size: 200% 100%;
+  animation: settings-shimmer var(--ip-duration-skeleton) linear infinite;
+}
+.refresh-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--ip-spacing-0_5);
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--ip-color-bg-tertiary);
+}
+.refresh-progress::after {
+  content: "";
+  display: block;
+  width: 35%;
+  height: 100%;
+  background: var(--ip-primary-500);
+  animation: settings-refresh var(--ip-duration-skeleton) linear infinite;
+}
+@keyframes settings-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes settings-refresh {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-row, .refresh-progress::after { animation: none; }
+  .refresh-progress::after { width: 100%; }
 }
 .profile-list {
   flex: 1;

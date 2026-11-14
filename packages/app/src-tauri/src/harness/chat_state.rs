@@ -51,13 +51,20 @@ impl ChatState {
     /// 返回新建的 CancellationToken，供流式协程持有。
     /// 如果同一会话已有在途生成，返回错误而非静默覆盖。
     pub fn start(&self, conv_id: &str) -> AppResult<CancellationToken> {
+        let token = CancellationToken::new();
+        self.start_with_token(conv_id, token.clone())?;
+        Ok(token)
+    }
+
+    /// Atomically admit a child turn while preserving its parent's cancellation
+    /// chain. Unlike register, this never replaces an already running turn.
+    pub fn start_with_token(&self, conv_id: &str, token: CancellationToken) -> AppResult<()> {
         let mut map = self.lock();
         if map.contains_key(conv_id) {
             return Err(AppError::Internal("会话已有在途生成任务".into()));
         }
-        let token = CancellationToken::new();
-        map.insert(conv_id.to_string(), token.clone());
-        Ok(token)
+        map.insert(conv_id.to_string(), token);
+        Ok(())
     }
 
     /// 直接注册一个已有的 CancellationToken
@@ -120,6 +127,35 @@ impl Clone for ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_resume_admission_is_atomic_and_keeps_parent_cancellation() {
+        let state = Arc::new(ChatState::new());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let parent = CancellationToken::new();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                let token = parent.child_token();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.start_with_token("same-child", token).is_ok()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let accepted = workers
+            .into_iter()
+            .map(|worker| usize::from(worker.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(
+            accepted, 1,
+            "two retries must not replace each other's running token"
+        );
+        parent.cancel();
+        assert!(state.token_of("same-child").unwrap().is_cancelled());
+    }
 
     /// 空闲会话（无在途令牌）→ None（Steer 分支据此走普通发送路径）。
     #[test]

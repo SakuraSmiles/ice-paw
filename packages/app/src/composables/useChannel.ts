@@ -44,7 +44,7 @@ import type {
 } from "../types";
 
 /** 频道行为事件三 kind（后端 event_log 词表；渲染/轨迹两处消费同源） */
-const CHANNEL_EVENT_KINDS = new Set(["channel_election", "channel_coordinator", "channel_mention"]);
+const CHANNEL_EVENT_KINDS = new Set(["channel_election", "channel_coordinator", "channel_mention", "channel_router_migrated", "router_decision"]);
 
 /** 选举 turn_id 前缀（后端 run_election；同届选举事件同 turn_id，投票行事件同前缀） */
 const ELECTION_TURN_PREFIX = "election:";
@@ -64,6 +64,7 @@ const electionCards = ref<ElectionCard[]>([]);
 const electionVoteIds = ref<Set<string>>(new Set());
 /** notices / cards 归属会话（bus 增量据此过滤；与 loadChannelNotices 的目标对齐） */
 let boundConvId: string | null = null;
+let noticeRequest = 0;
 
 /** 一届选举的聚合视图（started→vote×N→result 一张卡） */
 export interface ElectionCard {
@@ -73,7 +74,7 @@ export interface ElectionCard {
   createdAt: string;
   /** 按投票先后序（含弃权票） */
   votes: ChannelElectionVote[];
-  /** null = 进行中 / 中断（无 result 事件） */
+  /** null = 旧版历史未记录结果，不代表当前仍在选举。 */
   result: ChannelElectionResult | null;
 }
 
@@ -86,6 +87,7 @@ export function useChannel() {
  *  竞态守卫：await 期间再切会话——晚到的旧响应按目标会话 id 丢弃。 */
 export async function loadChannelNotices(convId: string | null): Promise<void> {
   boundConvId = convId;
+  const request = ++noticeRequest;
   const chat = useChatStore();
   const conv = convId ? chat.conversations.find((c) => c.id === convId) : null;
   if (!conv || conv.kind !== "channel") {
@@ -98,9 +100,10 @@ export async function loadChannelNotices(convId: string | null): Promise<void> {
     // listEvents(convId, N) = 尾部 N 条、seq 升序（list_tail reverse 语义）；
     // conv 在场 ⇒ convId 非空（find 的键就是它），窄化取 conv.id
     const evts = await bridge.trajectory.listEvents(conv.id, FETCH_WINDOW);
-    if (boundConvId !== convId) return; // 拉取在途切走：丢弃过期响应
+    if (boundConvId !== convId || request !== noticeRequest) return;
     applyEvents(evts);
   } catch (e) {
+    if (boundConvId !== convId || request !== noticeRequest) return;
     console.error("加载频道事件失败:", e);
     notices.value = [];
     electionCards.value = [];
@@ -146,9 +149,17 @@ function applyEvents(evts: SessionEvent[]): void {
   const winnerIds = new Set(
     cards.filter((c) => c.result?.winner_agent_id).map((c) => c.result!.winner_agent_id!),
   );
+  // 聊天区一项决定只留最新阶段；轨迹仍保留全部追加事实。
+  const latestDecision = new Map<string, SessionEvent>();
+  for (const event of evts) {
+    if (event.kind !== "router_decision") continue;
+    const previous = latestDecision.get(event.payload.decision_id);
+    if (!previous || previous.seq < event.seq) latestDecision.set(event.payload.decision_id, event);
+  }
   const ns = evts
     .filter((e) => {
       if (!CHANNEL_EVENT_KINDS.has(e.kind)) return false;
+      if (e.kind === "router_decision") return latestDecision.get(e.payload.decision_id) === e;
       if (e.kind === "channel_election") return false; // 已进卡
       if (e.kind === "channel_mention") {
         const p = e.payload as ChannelMentionPayload;
@@ -196,15 +207,17 @@ export async function initChannel(): Promise<() => void> {
     electionCards.value = [];
     electionVoteIds.value = new Set();
     boundConvId = null;
+    noticeRequest++;
   };
 }
 
 /** 补拉当前会话尾部的频道事件（cap 内幂等替换——比逐条拼 payload 稳，
  *  bus note 只有 kind 无 payload，本地拼不出完整通知行/卡） */
 async function pullLatestNotice(convId: string): Promise<void> {
+  const request = ++noticeRequest;
   try {
     const evts = await bridge.trajectory.listEvents(convId, FETCH_WINDOW);
-    if (boundConvId !== convId) return;
+    if (boundConvId !== convId || request !== noticeRequest) return;
     applyEvents(evts);
   } catch {
     // 拉取失败保持现状（下次事件再试；轨迹页始终有全量）

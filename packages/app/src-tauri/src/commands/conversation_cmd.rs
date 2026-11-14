@@ -137,10 +137,33 @@ pub async fn delete_conversation(
     auth_sessions: State<'_, crate::harness::authority::AuthSessionRegistry>,
     id: String,
 ) -> AppResult<()> {
+    delete_conversation_inner(state.inner(), auth_sessions.inner(), &id).await
+}
+
+async fn delete_conversation_inner(
+    pool: &SqlitePool,
+    auth_sessions: &crate::harness::authority::AuthSessionRegistry,
+    id: &str,
+) -> AppResult<()> {
+    ensure_conversation_content_writable(pool, id).await?;
     // L0：授权记忆按 conversation 跨轮持久，会话删除即彻底清除（内存卫生，
     // 也让「删除重建同 id」语义干净——虽然新会话实际是新 uuid）
-    auth_sessions.remove(&id);
-    repo::conversation::delete(state.inner(), &id).await
+    auth_sessions.remove(id);
+    repo::conversation::delete(pool, id).await
+}
+
+/// 普通用户命令不能改写/删除 Router 系统流；项目整体数据处置仍走独立治理入口。
+pub(crate) async fn ensure_conversation_content_writable(
+    pool: &SqlitePool,
+    id: &str,
+) -> AppResult<()> {
+    let conversation = repo::conversation::get_by_id(pool, id).await?;
+    if conversation.kind == "router" {
+        return Err(crate::error::AppError::Validation(
+            "Router 审计会话只读，不能直接写入消息或删除记录。请在项目频道提交任务；需要清理项目数据时使用项目的数据处置入口。".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Task 3b: 更新对话级工具覆盖。
@@ -392,4 +415,114 @@ pub async fn get_read_route_status(
         entries: route_registry.snapshot(),
         resolved,
     })
+}
+
+#[cfg(test)]
+mod audit_readonly_tests {
+    use super::*;
+    use crate::harness::authority::AuthSessionRegistry;
+
+    async fn pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./src/db/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agents (id,name,provider,model,api_key_ref) VALUES ('a','test','mock','m','slot')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id,agent_id,kind) VALUES ('audit','a','router'),('chat','a','chat')").execute(&pool).await.unwrap();
+        for id in ["audit", "chat"] {
+            repo::session_event::append(
+                &pool,
+                id,
+                "router_model_call",
+                "agent:a",
+                Some("trigger"),
+                None,
+                r#"{"call_id":"original","phase":"started"}"#,
+            )
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn router_delete_rejects_before_authorization_cleanup_and_keeps_exact_audit() {
+        let pool = pool().await;
+        let sessions = AuthSessionRegistry::new();
+        sessions
+            .session_for("audit")
+            .mark_tool_authorized("run_command")
+            .await;
+        let before: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT seq,payload FROM session_events WHERE session_id='audit' ORDER BY seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let error = delete_conversation_inner(&pool, &sessions, "audit")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::error::AppError::Validation(ref message) if message.contains("审计会话只读"))
+        );
+        assert!(
+            sessions
+                .session_for("audit")
+                .is_tool_authorized("run_command")
+                .await
+        );
+        assert!(repo::conversation::get_by_id(&pool, "audit").await.is_ok());
+        let after: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT seq,payload FROM session_events WHERE session_id='audit' ORDER BY seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn ordinary_delete_keeps_existing_cleanup_contract_and_query_failure_is_closed() {
+        let pool = pool().await;
+        let sessions = AuthSessionRegistry::new();
+        sessions
+            .session_for("chat")
+            .mark_tool_authorized("run_command")
+            .await;
+        delete_conversation_inner(&pool, &sessions, "chat")
+            .await
+            .unwrap();
+        assert!(
+            !sessions
+                .session_for("chat")
+                .is_tool_authorized("run_command")
+                .await
+        );
+        assert!(repo::conversation::get_by_id(&pool, "chat").await.is_err());
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id='chat'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(events, 0);
+        sessions
+            .session_for("audit")
+            .mark_tool_authorized("run_command")
+            .await;
+        pool.close().await;
+        assert!(delete_conversation_inner(&pool, &sessions, "audit")
+            .await
+            .is_err());
+        assert!(
+            sessions
+                .session_for("audit")
+                .is_tool_authorized("run_command")
+                .await
+        );
+    }
 }

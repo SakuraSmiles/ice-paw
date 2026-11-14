@@ -4,8 +4,10 @@
 // 动作钮（⇄ 切换空间开菜单 / 快速新建 / 管理）——显示/切换/管理三动作三入口。
 // 开关态（isOpen）与快速新建表单态内部自持；select / create / manage / open
 // 通过 emit 上交 Sidebar 处理。
-import { ref, computed, nextTick } from "vue";
+import { ref, computed, nextTick, useId } from "vue";
 import { TASK_SCOPE } from "../../stores/project";
+import { useEscapeStack } from "../../composables/useEscapeStack";
+import { useClickOutside } from "../../composables/useClickOutside";
 import { Folder, FolderPlus, List } from "@lucide/vue";
 import type { Project } from "../../types";
 
@@ -28,16 +30,65 @@ const emit = defineEmits<{
 
 const isOpen = ref(false);
 const isScoped = computed(() => props.scopeProjectId !== null);
+const wrapRef = ref<HTMLElement | null>(null);
+const menuRef = ref<HTMLElement | null>(null);
+const triggerRef = ref<HTMLButtonElement | null>(null);
+const createTriggerRef = ref<HTMLButtonElement | null>(null);
+const menuCreateTriggerRef = ref<HTMLButtonElement | null>(null);
+const menuId = useId();
+
+function closeMenu(returnFocus = false) {
+  isOpen.value = false;
+  creating.value = false;
+  newName.value = "";
+  if (returnFocus) triggerRef.value?.focus();
+}
+async function openMenu(edge?: "first" | "last") {
+  isOpen.value = true;
+  await nextTick();
+  if (!isOpen.value) return;
+  const buttons = menuRef.value?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
+  const target = edge
+    ? buttons?.[edge === "last" ? buttons.length - 1 : 0]
+    : menuRef.value?.querySelector<HTMLButtonElement>(".switcher-item.active") ?? buttons?.[0];
+  target?.focus();
+}
+function toggleMenu() {
+  if (isOpen.value) closeMenu();
+  else void openMenu();
+}
+function onTriggerKeydown(event: KeyboardEvent) {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  void openMenu(event.key === "ArrowUp" ? "last" : "first");
+}
+function onMenuKeydown(event: KeyboardEvent) {
+  if ((event.target as HTMLElement).matches("input, textarea, [contenteditable=true]")) return;
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const buttons = [...(menuRef.value?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
+  if (!buttons.length) return;
+  event.preventDefault();
+  const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+    : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+  buttons[next].focus();
+}
+function onFocusout(event: FocusEvent) {
+  if (!isOpen.value) return; // 胶囊内联创建是编辑表单，失焦不能丢弃名称草稿。
+  if (event.relatedTarget) {
+    if (!wrapRef.value?.contains(event.relatedTarget as Node)) closeMenu();
+    return;
+  }
+  void nextTick(() => { if (isOpen.value && !wrapRef.value?.contains(document.activeElement)) closeMenu(); });
+}
 
 function onSelect(id: string | null) {
-  isOpen.value = false;
-  creating.value = false; // 菜单内表单开着时点列表项 = 放弃输入，防下次开菜单残留表单
+  closeMenu(true);
   emit("select", id);
 }
 
 function onManage() {
-  isOpen.value = false;
-  creating.value = false;
+  closeMenu();
   emit("manage");
 }
 
@@ -71,8 +122,10 @@ async function startCreateInMenu() {
   nameInput.value?.focus();
 }
 function cancelCreate() {
+  const inMenu = props.collapsed && isOpen.value;
   creating.value = false;
   newName.value = "";
+  void nextTick(() => { (inMenu ? menuCreateTriggerRef.value : createTriggerRef.value)?.focus(); });
 }
 function confirmCreate() {
   const name = newName.value.trim();
@@ -83,11 +136,13 @@ function confirmCreate() {
   if (props.collapsed) isOpen.value = false;
   emit("create", name);
 }
+useEscapeStack(() => { if (creating.value) cancelCreate(); else closeMenu(true); }, () => isOpen.value || creating.value);
+useClickOutside(wrapRef, () => closeMenu(), () => isOpen.value, { capture: true });
 </script>
 
 <template>
   <!-- 项目空间胶囊（position:relative 是切换菜单向下/向右弹出的锚点） -->
-  <div class="project-capsule" :class="{ collapsed }">
+  <div ref="wrapRef" class="project-capsule" :class="{ collapsed }" @focusout="onFocusout">
     <!-- 快速新建：整行原地替换为迷你表单（纯名字，Enter 确认 / Esc 取消）。
          收起态不在此渲染（胶囊只剩单图标钮）——表单收进菜单头部下方（见 nav 内） -->
     <div v-if="creating && !collapsed" class="switcher-create">
@@ -99,7 +154,6 @@ function confirmCreate() {
         placeholder="项目名称"
         maxlength="60"
         @keydown.enter.prevent="confirmCreate"
-        @keydown.esc.prevent="cancelCreate"
       />
       <div class="create-actions">
         <button class="create-btn" :disabled="!newName.trim()" title="创建" @click="confirmCreate">
@@ -130,10 +184,15 @@ function confirmCreate() {
         <!-- 右侧：动作钮（⇄ 切换空间 / 快速新建 / 管理）——对集合的操作外置，不藏进菜单 -->
         <div class="capsule-actions">
           <button
+            ref="triggerRef"
             class="capsule-btn"
             :class="{ 'switcher-open': isOpen }"
             title="切换项目空间"
-            @click="isOpen = !isOpen"
+            aria-haspopup="menu"
+            :aria-expanded="isOpen"
+            :aria-controls="menuId"
+            @click="toggleMenu"
+            @keydown="onTriggerKeydown"
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="17 1 21 5 17 9" />
@@ -142,7 +201,7 @@ function confirmCreate() {
               <path d="M21 13v2a4 4 0 0 1-4 4H3" />
             </svg>
           </button>
-          <button class="capsule-btn" title="快速新建项目" @click="startCreate">
+          <button ref="createTriggerRef" class="capsule-btn" title="快速新建项目" @click="startCreate">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
             </svg>
@@ -161,12 +220,15 @@ function confirmCreate() {
            「看项目详情」同样收进菜单流（选空间后从别处进详情） -->
       <button
         v-else
+        ref="triggerRef"
         class="switcher-rail-btn"
         :class="{ 'switcher-open': isOpen }"
         :title="`项目空间：${currentProjectName}——点击切换`"
         aria-haspopup="menu"
         :aria-expanded="isOpen"
-        @click="isOpen = !isOpen"
+        :aria-controls="menuId"
+        @click="toggleMenu"
+        @keydown="onTriggerKeydown"
       >
         <Folder :size="18" />
       </button>
@@ -177,18 +239,18 @@ function confirmCreate() {
          会锚到 .sidebar 上（真机事故：top:calc(100%+6px) 参照整个侧边栏高度，
          菜单弹到视口外——「点了没反应」的真正根因）。开合用 class 驱动（open）
          + CSS transition，不走 <Transition>+v-if 插拔（首开不挂载，见前 commit） -->
-    <div class="switcher-overlay" :class="{ open: isOpen }" @click="isOpen = false" />
-    <nav class="switcher-menu" :class="{ open: isOpen, collapsed }" :aria-hidden="!isOpen || undefined">
+    <div class="switcher-overlay" :class="{ open: isOpen }" @click="closeMenu()" />
+    <nav :id="menuId" ref="menuRef" class="switcher-menu" :class="{ open: isOpen, collapsed }" role="menu" aria-label="切换项目空间" :aria-hidden="!isOpen || undefined" :inert="!isOpen" @keydown="onMenuKeydown">
       <!-- 收起态头部：把展开态胶囊上的「快速新建 / 项目列表」两入口收进来
            （用户拍板 2026-09-01——收起态胶囊只剩单图标钮，对集合的操作回归
            菜单头部）。sticky：列表滚长时头部吸附在菜单顶 -->
       <div v-if="collapsed" class="switcher-menu-header">
         <span class="menu-header-label">项目空间</span>
         <div class="menu-header-actions">
-          <button class="menu-action-btn" title="快速新建项目" @click="startCreateInMenu">
+          <button ref="menuCreateTriggerRef" role="menuitem" class="menu-action-btn" title="快速新建项目" @click="startCreateInMenu">
             <FolderPlus :size="15" />
           </button>
-          <button class="menu-action-btn" title="项目列表" @click="onManage">
+          <button role="menuitem" class="menu-action-btn" title="项目列表" @click="onManage">
             <List :size="15" />
           </button>
         </div>
@@ -205,7 +267,6 @@ function confirmCreate() {
           placeholder="项目名称"
           maxlength="60"
           @keydown.enter.prevent="confirmCreate"
-          @keydown.esc.prevent="cancelCreate"
         />
         <div class="create-actions">
           <button class="create-btn" :disabled="!newName.trim()" title="创建" @click="confirmCreate">
@@ -218,7 +279,7 @@ function confirmCreate() {
       </div>
 
       <div class="switcher-list">
-        <button class="switcher-item" :class="{ active: !isScoped }" @click="onSelect(null)">
+        <button role="menuitem" class="switcher-item" :class="{ active: !isScoped }" @click="onSelect(null)">
           <span class="item-mark"><span class="item-dot muted" /></span>
           <span class="item-name">散落会话</span>
           <svg v-if="!isScoped" class="item-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -227,7 +288,7 @@ function confirmCreate() {
         </button>
         <!-- 定时任务虚拟空间（0.9.20）：列表 = 全部任务载体会话。mark 形态与
              散落同款 muted dot（同为非项目虚拟空间，视觉归族；辨识靠名字） -->
-        <button class="switcher-item" :class="{ active: scopeProjectId === TASK_SCOPE }" @click="onSelect(TASK_SCOPE)">
+        <button role="menuitem" class="switcher-item" :class="{ active: scopeProjectId === TASK_SCOPE }" @click="onSelect(TASK_SCOPE)">
           <span class="item-mark"><span class="item-dot muted" /></span>
           <span class="item-name">定时任务</span>
           <svg v-if="scopeProjectId === TASK_SCOPE" class="item-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -239,6 +300,7 @@ function confirmCreate() {
           <button
             v-for="p in projects"
             :key="p.id"
+            role="menuitem"
             class="switcher-item"
             :class="{ active: scopeProjectId === p.id }"
             @click="onSelect(p.id)"

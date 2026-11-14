@@ -1,8 +1,10 @@
 <!-- AgentPicker — 选择 Agent 弹窗：项目成员优先、关闭条件 -->
 <script setup lang="ts">
 import { computed } from "vue";
+import { ChevronRight, X } from "@lucide/vue";
 import { useAgentStore } from "../../stores/agent";
 import EntityAvatar from "../common/EntityAvatar.vue";
+import ModalOverlay from "../common/ModalOverlay.vue";
 
 const props = defineProps<{ agentIds?: string[] }>();
 const emit = defineEmits<{
@@ -22,14 +24,12 @@ const visibleAgents = computed(() =>
 </script>
 
 <template>
-  <div class="picker-overlay" @click.self="emit('close')">
+  <ModalOverlay class="picker-overlay" label="选择 Agent" :initial-focus="visibleAgents.length ? '.picker-item' : '.picker-close'" @close="emit('close')">
     <div class="picker-panel">
       <div class="picker-header">
-        <h3 class="picker-title">选择助手</h3>
-        <button class="picker-close" @click="emit('close')">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
+        <h3 class="picker-title">选择 Agent</h3>
+        <button class="picker-close" type="button" aria-label="关闭 Agent 选择" @click="emit('close')">
+          <X :size="16" />
         </button>
       </div>
       <div class="picker-list">
@@ -45,13 +45,11 @@ const visibleAgents = computed(() =>
             <div class="picker-name">{{ a.name }}</div>
             <div class="picker-desc">{{ a.description || a.model }}</div>
           </div>
-          <svg class="picker-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="9 18 15 12 9 6" />
-          </svg>
+          <ChevronRight class="picker-arrow" :size="16" />
         </button>
       </div>
     </div>
-  </div>
+  </ModalOverlay>
 </template>
 
 <style scoped>

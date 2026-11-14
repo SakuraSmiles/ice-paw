@@ -364,8 +364,11 @@ pub(crate) async fn execute_tool_round(
                                 }
                                 AuthScope::ThisDir => match &directory_path {
                                     Some(dir) => session.mark_dir_authorized(dir).await,
-                                    // 无路径（Confirm 级工具）→ 退化为工具档（协议注释已声明）
-                                    None => session.mark_tool_authorized(&tool_name).await,
+                                    // 无路径工具保留既有退化；路径无法解析时不能扩成整个工具。
+                                    None if file_path.is_empty() && paths.is_empty() => {
+                                        session.mark_tool_authorized(&tool_name).await;
+                                    }
+                                    None => {}
                                 },
                             }
                             tracing::info!(
@@ -1049,12 +1052,40 @@ async fn inspect_tool_for_auth(
     let decision = if matches!(level, AuthorizationLevel::PathWhitelist) && !extracted.is_empty() {
         let mut decision = AuthorizationDecision::Allow;
         for (key, path) in extracted {
-            let path_decision = if path_within_workspace(&path, workspace) {
+            let resolved = crate::infra::auth_path::resolve(Path::new(&path));
+            let resolved_path = resolved.as_ref().ok().and_then(|target| {
+                let actual = crate::infra::path_norm::strip_verbatim(target)
+                    .to_string_lossy()
+                    .into_owned();
+                (crate::infra::path_norm::auth_cache_key(&path)
+                    != crate::infra::path_norm::auth_cache_key(&actual))
+                .then_some(actual)
+            });
+            let mut path_decision = if path_within_workspace(&path, workspace) {
                 AuthorizationDecision::Allow
             } else {
                 check_authorization_with_session(level, &path, whitelist, tool_name, args, session)
                     .await
             };
+            if let AuthorizationDecision::Confirm {
+                file_path, reason, ..
+            } = &mut path_decision
+            {
+                match &resolved {
+                    Ok(_) => {
+                        // 用户批准的是所见的真实落点，后续授权记忆不能跟随原链接改指向。
+                        if let Some(actual) = &resolved_path {
+                            *file_path = actual.clone();
+                            *reason = format!("路径指向未授权位置 '{}'，请确认本次访问", actual);
+                        }
+                    }
+                    Err(error) => {
+                        *reason = "无法确认路径的实际位置，链接可能失效或目录不可访问；请检查路径后重试，或仅批准本次访问".into();
+                        tracing::warn!(target: "ice_paw.tool_auth", path = %path, error = %error,
+                            "真实路径解析失败，不使用路径授权放行");
+                    }
+                }
+            }
             let requires_approval = !matches!(path_decision, AuthorizationDecision::Allow);
             if requires_approval && matches!(decision, AuthorizationDecision::Allow) {
                 representative_key = key.clone();
@@ -1063,6 +1094,7 @@ async fn inspect_tool_for_auth(
             paths.push(ToolAuthPath {
                 key,
                 path,
+                resolved_path,
                 requires_approval,
             });
         }
@@ -1083,7 +1115,16 @@ async fn inspect_tool_for_auth(
     };
     let directory_path = match &decision {
         AuthorizationDecision::Confirm { file_path, .. } => {
-            dir_grant_target(&representative_key, file_path)
+            if matches!(level, AuthorizationLevel::PathWhitelist) {
+                crate::infra::auth_path::resolve(Path::new(file_path))
+                    .ok()
+                    .and_then(|target| {
+                        let display = crate::infra::path_norm::strip_verbatim(&target);
+                        dir_grant_target(&representative_key, &display.to_string_lossy())
+                    })
+            } else {
+                dir_grant_target(&representative_key, file_path)
+            }
         }
         _ => None,
     };
@@ -1147,21 +1188,19 @@ pub(crate) async fn build_tool_ctx(
 
 /// 判断 file_path 是否在 agent workspace 内。
 ///
-/// 授权免弹窗的单一判定，经 `infra::path_norm::path_within`（词法归一 +
-/// 组件级比较 + Windows 大小写/`..`/verbatim 前缀安全）：
-/// - 存在路径先 canonicalize（解析符号链接，防链接逃逸出 workspace）
-/// - 不存在（新建文件/未建目录）回退词法归一——旧实现此处拿原始串与
-///   canonicalize 的 `\\?\` verbatim 形直接 starts_with，Windows 恒 false，
-///   workspace 内所有不存在路径 100% 误弹审批（0.3.5 生产反馈）
+/// 新文件也解析已有父目录的真实落点，再做组件级比较；不能因为末端不存在
+/// 就忽略父目录的链接。解析失败不视为工作区内，交由普通审批流程处理。
 fn path_within_workspace(file_path: &str, workspace: &Option<PathBuf>) -> bool {
     let Some(ws) = workspace else {
         return false;
     };
-    let target = match Path::new(file_path).canonicalize() {
-        Ok(cfp) => cfp,
-        Err(_) => crate::infra::path_norm::lexical_normalize(Path::new(file_path)),
+    let Ok(target) = crate::infra::auth_path::resolve(Path::new(file_path)) else {
+        return false;
     };
-    crate::infra::path_norm::path_within(&target, ws)
+    let Ok(root) = crate::infra::auth_path::resolve(ws) else {
+        return false;
+    };
+    crate::infra::path_norm::path_within(&target, &root)
 }
 
 /// 从工具参数 JSON 提取**全部**路径字段（`path` / `file_path` / `dir` / `source` /

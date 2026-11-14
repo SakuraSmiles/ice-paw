@@ -17,7 +17,7 @@
   - 图标一律 @lucide/vue；瞬态清理 onActivated（KeepAlive 防测试态残留）
 -->
 <script setup lang="ts">
-import { ref, computed, onMounted, onActivated } from "vue";
+import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted } from "vue";
 import {
   Plus, Trash2, FlaskConical, Loader2, Check, X, HelpCircle, ChevronRight, Eye, EyeOff,
 } from "@lucide/vue";
@@ -44,6 +44,18 @@ type TestState =
 
 const prefs = ref<UserPreferences>({});
 const loading = ref(true);
+const refreshing = ref(false);
+let loaded = false;
+let loadRequest = 0;
+let profileRequest = 0;
+let mutationRevision = 0;
+let pendingMutations = 0;
+function beginMutation() {
+  mutationRevision++;
+  profileRequest++;
+  pendingMutations++;
+  return () => { pendingMutations--; mutationRevision++; };
+}
 const loadError = ref<string | null>(null);
 /** 保存成功提示，2s 淡出（状态上屏，不做保存按钮） */
 const savedTip = ref(false);
@@ -58,7 +70,9 @@ function okFailMsg(t: TestState): string {
 }
 
 const { providers: providerList, loadProviders } = useProviders();
-const { profiles, loadModelProfiles: sharedLoad } = useModelProfiles();
+const { loadModelProfiles: sharedLoad } = useModelProfiles();
+// 后台列表先落页内快照，通过时序检查后才应用，旧响应不污染共享目录。
+const profiles = ref<ModelProfile[]>([]);
 /** agent 列表快照（引用计数用——只读，编辑入口在智能体页）。后端删除守卫同源
  *  （agents_referencing），前端计数与其对齐防「计数说可删、删除被拒」的矛盾 */
 const agents = ref<Agent[]>([]);
@@ -133,28 +147,40 @@ function applyServer(row: ProfileRowUI, p: ModelProfile, fields: ProfileRowKey[]
 type ProfileRowKey = "alias" | "provider" | "model" | "base_url" | "api_key";
 
 /** 列表重建：已存在的行保留对象（保用户草稿），新行从服务端快照构造 */
-function rebuildRows() {
+function rebuildRows(preserveMissingDrafts = false) {
   const next: ProfileRowUI[] = [];
   for (const p of profiles.value) {
     const existing = rows.value.find((r) => r.id === p.id);
     if (existing) {
-      existing.server = p;
-      existing.hasApiKey = p.has_api_key;
+      const editing = expandedId.value === existing.id || rowDirty(existing);
+      applyServer(existing, p, editing ? [] : ["alias", "provider", "model", "base_url"]);
       next.push(existing);
     } else {
       next.push(makeRow(p));
+    }
+  }
+  if (preserveMissingDrafts) {
+    // 远端已删除的行也不吞掉本地输入；之后显式保存仍由后端存在性校验表态。
+    for (const row of rows.value) {
+      if (!next.some((entry) => entry.id === row.id)
+        && (expandedId.value === row.id || rowDirty(row))) next.push(row);
     }
   }
   rows.value = next;
 }
 
 async function reloadProfiles() {
-  await sharedLoad(true);
+  const request = ++profileRequest;
+  const revision = mutationRevision;
+  const next = await sharedLoad(true);
+  if (request !== profileRequest || revision !== mutationRevision) return;
+  profiles.value = next;
   rebuildRows();
 }
 
 /** 提交一批变更：成功回填服务端快照并返回 true，失败行级 inline 返回 false */
 async function saveRow(row: ProfileRowUI, patch: ProfilePatch, fields: ProfileRowKey[]): Promise<boolean> {
+  const finish = beginMutation();
   delete rowErrors.value[row.id];
   row.test = { status: "idle" };
   row.saving = true;
@@ -168,6 +194,7 @@ async function saveRow(row: ProfileRowUI, patch: ProfilePatch, fields: ProfileRo
     return false;
   } finally {
     row.saving = false;
+    finish();
   }
 }
 
@@ -400,6 +427,7 @@ function onKeyLeave(row: ProfileRowUI) {
 // ---- 测试 / 删除 ----
 async function testRow(row: ProfileRowUI) {
   if (row.test.status === "testing") return;
+  const finish = beginMutation();
   row.test = { status: "testing" };
   try {
     // profileId 腿：服务端取存量凭据；keyDraft 已填则入参优先（测未保存的新 Key）。
@@ -420,7 +448,7 @@ async function testRow(row: ProfileRowUI) {
     row.test = { status: "fail", msg: msgOf(e) };
   } finally {
     // 探测是真实调用——后端已把结果沉淀为健康三列，刷新让状态点即时反映
-    await reloadProfiles();
+    try { await reloadProfiles(); } finally { finish(); }
   }
 }
 
@@ -435,6 +463,7 @@ function onDeleteClick(row: ProfileRowUI) {
 }
 
 async function deleteRow(row: ProfileRowUI) {
+  const finish = beginMutation();
   delete rowErrors.value[row.id];
   try {
     await bridge.modelProfiles.delete(row.id);
@@ -445,6 +474,8 @@ async function deleteRow(row: ProfileRowUI) {
   } catch (e) {
     // 后端删除守卫：仍被视觉链/语义检索引用 → 三段式拒绝，inline 指路先解引用
     rowErrors.value[row.id] = { msg: stripInvokePrefix(msgOf(e)), retry: () => void deleteRow(row) };
+  } finally {
+    finish();
   }
 }
 
@@ -511,6 +542,7 @@ async function submitCreate() {
     createError.value = "自定义端点必须填写 URL（如 http://localhost:11434/v1）"; return;
   }
   creatingBusy.value = true;
+  const finish = beginMutation();
   createError.value = null;
   try {
     await bridge.modelProfiles.create({
@@ -527,6 +559,7 @@ async function submitCreate() {
     createError.value = stripInvokePrefix(msgOf(e));
   } finally {
     creatingBusy.value = false;
+    finish();
   }
 }
 
@@ -593,6 +626,7 @@ function resetRowToServer(row: ProfileRowUI) {
 async function confirmProfileEdit() {
   const pe = pendingEdit.value;
   if (!pe) return;
+  const finish = beginMutation();
   rebuilding.value = true;
   switchError.value = null;
   try {
@@ -620,6 +654,7 @@ async function confirmProfileEdit() {
     await reloadProfiles();
   } finally {
     rebuilding.value = false;
+    finish();
   }
 }
 
@@ -627,24 +662,40 @@ async function confirmProfileEdit() {
 // 加载 / 瞬态清理
 // =========================================================================
 async function load() {
-  loading.value = true;
-  loadError.value = null;
+  // 动作自己的 reloadProfiles 负责收尾，激活刷新不能夺走其请求代号。
+  if (pendingMutations) return;
+  const request = ++loadRequest;
+  const listRequest = ++profileRequest;
+  const revision = mutationRevision;
+  const background = loaded;
+  loading.value = !background;
+  refreshing.value = background;
+  if (!background) loadError.value = null;
   try {
     // 解构位 = 数组位（曾被 4 项 Promise.all 两名解构错拿 loadProviders 结果——
     // agents 全空、计数静默漏算，测试 DEBUG 实锤）；要解构的放同一组
-    const [raw, agentList] = await Promise.all([
+    const [raw, agentList, profileList] = await Promise.all([
       bridge.preferences.get(),
       bridge.agents.list(),
+      bridge.modelProfiles.list(),
+      loadProviders(),
     ]);
-    await Promise.all([loadProviders(), sharedLoad()]);
+    if (request !== loadRequest || listRequest !== profileRequest || revision !== mutationRevision
+      || pendingMutations) return;
     prefs.value = raw;
     agents.value = agentList;
-    rebuildRows();
+    profiles.value = profileList;
+    rebuildRows(background);
+    loaded = true;
+    loadError.value = null;
   } catch (e) {
     console.error("加载模型配置失败:", e);
-    loadError.value = msgOf(e);
+    if (request === loadRequest && revision === mutationRevision && !background) loadError.value = msgOf(e);
   } finally {
-    loading.value = false;
+    if (request === loadRequest) {
+      loading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
@@ -655,25 +706,24 @@ onMounted(load);
 // 都可能在其他页变化（通用页测试/增删引用），keep-alive 下 onMounted 不再跑，
 // 不刷新就会拿着旧快照谎报「未调用」（2026-09-08 实案）。rebuildRows 保留行
 // 对象，编辑草稿不动。
-onActivated(async () => {
-  rows.value.forEach((r) => { r.test = { status: "idle" }; });
-  try {
-    const [raw, agentList] = await Promise.all([
-      bridge.preferences.get(),
-      bridge.agents.list(),
-    ]);
-    await sharedLoad(true);
-    prefs.value = raw;
-    agents.value = agentList;
-    rebuildRows();
-  } catch {
-    // 刷新失败保留旧快照（不置 loadError——页面已可用，别整页报错）
-  }
+let activatedOnce = false;
+onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return; }
+  rows.value.forEach((r) => { if (r.test.status !== "testing") r.test = { status: "idle" }; });
+  void load();
 });
+function invalidateLoad() {
+  loadRequest++;
+  loading.value = false;
+  refreshing.value = false;
+}
+onDeactivated(invalidateLoad);
+onUnmounted(invalidateLoad);
 </script>
 
 <template>
   <div class="settings-content-inner">
+    <div v-if="refreshing" class="refresh-progress" role="progressbar" aria-label="正在刷新模型" />
     <div class="content-header">
       <div class="content-heading">
         <h2 class="content-title">模型</h2>
@@ -953,12 +1003,18 @@ onActivated(async () => {
 
 /* ===== 页面布局 ===== */
 .settings-content-inner {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   padding: 0;
   min-height: 0;
 }
+
+.refresh-progress { position: absolute; inset: 0 0 auto; height: 2px; overflow: hidden; pointer-events: none; background: var(--ip-primary-100); }
+.refresh-progress::after { content: ""; display: block; width: 30%; height: 100%; background: var(--ip-primary-500); animation: settings-refresh 1.2s linear infinite; }
+@keyframes settings-refresh { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
+@media (prefers-reduced-motion: reduce) { .refresh-progress::after { width: 100%; animation: none; } }
 
 .content-header {
   display: flex;

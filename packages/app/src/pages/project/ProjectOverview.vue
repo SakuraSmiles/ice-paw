@@ -32,6 +32,26 @@ const overview = ref<OverviewData | null>(null);
 
 const { tasks, load: loadTasks, refresh } = useProjectTasks(projectId);
 
+// Router / 临时工作者可在 Agent 列表首次加载后由后端创建。
+// 只为本页尚未查询过的缺失身份补拉一次；已删除的身份保持未知，避免刷新循环。
+const checkedTaskAgentIds = new Set<string>();
+const attemptedTaskSnapshots = new WeakSet();
+watch([tasks, () => agent.loaded, () => agent.loading], async ([currentTasks, loaded, loading]) => {
+  if (!loaded || loading || attemptedTaskSnapshots.has(currentTasks)) return;
+  const missing = new Set(currentTasks.flatMap((task) =>
+    [task.executor_agent_id, task.initiator_agent_id].filter(
+      (id): id is string => !!id && !agent.getById(id) && !checkedTaskAgentIds.has(id),
+    ),
+  ));
+  if (missing.size === 0) return;
+  // 失败不永久缓存“查无此人”，但同一任务快照不因 loading 翻转立即重试。
+  // 下一次任务刷新（包括重新进入概览）可重试，成功查无的旧身份则保持兜底显示。
+  attemptedTaskSnapshots.add(currentTasks);
+  if (await agent.load(true)) {
+    for (const id of missing) checkedTaskAgentIds.add(id);
+  }
+}, { immediate: true });
+
 async function loadOverview() {
   try {
     overview.value = await bridge.projects.getOverview(projectId.value);

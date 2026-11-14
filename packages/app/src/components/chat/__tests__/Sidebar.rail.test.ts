@@ -12,6 +12,7 @@ import { mount, flushPromises } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
 import Sidebar from "../Sidebar.vue";
 import { useChatStore } from "../../../stores/chat";
+import { TASK_SCOPE, useProjectStore } from "../../../stores/project";
 import type { Conversation } from "../../../types";
 
 const mockInvoke = vi.mocked(invoke);
@@ -75,6 +76,23 @@ function seedConversations(list: Conversation[]) {
 }
 
 describe("Sidebar 收起/展开（rail 模式）", () => {
+  it("展开侧栏可用键盘调整，尺寸与保存值同步；收起后把手退出 Tab 顺序", async () => {
+    const w = await mountSidebar();
+    const handle = w.get('[role="separator"]');
+    expect(handle.attributes("aria-label")).toBe("调整侧栏宽度");
+    expect(handle.attributes("aria-valuemin")).toBe("280");
+    await handle.trigger("keydown", { key: "ArrowRight" });
+    expect(handle.attributes("aria-valuenow")).toBe("328");
+    expect(w.find(".sidebar").attributes("style")).toContain("width: 328px");
+    expect(localStorage.getItem("icepaw-panel-sidebar")).toBe("328");
+    await handle.trigger("keydown", { key: "Enter" });
+    expect(handle.attributes("aria-valuenow")).toBe("320");
+    expect(localStorage.getItem("icepaw-panel-sidebar")).toBeNull();
+    await w.find('.btn-icon[title="收起侧边栏"]').trigger("click");
+    expect(w.find('[role="separator"]').exists()).toBe(false);
+    w.unmount();
+  });
+
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
@@ -101,6 +119,10 @@ describe("Sidebar 收起/展开（rail 模式）", () => {
 
   it("收起钮：localStorage 落 1、rail 树接管、主题钮归零（恒 ≤1 不变式）", async () => {
     const w = await mountSidebar();
+    const project = useProjectStore();
+    project.list = [{ id: "p1", name: "测试项目", agents: [] }] as never;
+    project.activeProjectId = "p1";
+    seedConversations([{ ...conv("channel", "历史频道标题"), project_id: "p1", kind: "channel" }]);
     expect(w.findAll(".btn-theme-toggle").length).toBe(1); // 展开态 footer 那份
 
     await w.find('.btn-icon[title="收起侧边栏"]').trigger("click");
@@ -109,6 +131,11 @@ describe("Sidebar 收起/展开（rail 模式）", () => {
     expect(w.find(".sidebar-rail").exists()).toBe(true);
     // 不变式：收起树无主题钮——全应用恒 ≤1 实例（若两态树同时渲染即破）
     expect(w.findAll(".btn-theme-toggle").length).toBe(0);
+    expect(w.get(".collaboration-rail-btn").attributes("title")).toContain("测试项目 · 项目协作");
+    expect(w.get(".collaboration-rail-btn").attributes("title")).not.toContain("历史频道标题");
+    project.activeProjectId = TASK_SCOPE;
+    await flushPromises();
+    expect(w.find(".collaboration-rail-btn").exists()).toBe(false);
   });
 
   it("会话 flyout：开 → 点项选中并关闭（搜索框已随频道改版移除，回归锁）", async () => {

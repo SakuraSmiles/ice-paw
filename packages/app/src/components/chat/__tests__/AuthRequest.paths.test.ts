@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+import { nextTick } from "vue";
 import { mount, type VueWrapper } from "@vue/test-utils";
 import AuthRequestCard from "../AuthRequestCard.vue";
 import AuthNoticeStack from "../AuthNoticeStack.vue";
@@ -103,6 +104,74 @@ describe("内联授权卡多路径展示", () => {
     expect(w.find(".auth-directory-hint").exists()).toBe(false);
     await w.find(".auth-btn-allow").trigger("click");
     expect(respond).toHaveBeenCalledWith("req-1", true, "this_dir", undefined);
+  });
+
+  it("无法确定真实授权目录时隐藏目录档，仍可仅批准本次", async () => {
+    const respond = vi.spyOn(useChatStore(), "respondToAuth").mockResolvedValue(undefined);
+    const w = mountRequest(request({ directory_path: null }));
+    expect(directoryOption(w)).toBeUndefined();
+    expect(w.find(".auth-directory-hint").exists()).toBe(false);
+    await w.find(".auth-btn-allow").trigger("click");
+    expect(respond).toHaveBeenCalledWith("req-1", true, "once", undefined);
+  });
+
+  it("当前请求失去可信目录后取消已选目录档，响应回退为 once", async () => {
+    const chat = useChatStore();
+    const respond = vi.spyOn(chat, "respondToAuth").mockResolvedValue(undefined);
+    const w = mountRequest(request());
+    await directoryOption(w).trigger("click");
+    chat.pendingAuthRequests = new Map([["c1", { payload: request({ directory_path: null }), receivedAt: Date.now() }]]);
+    await nextTick();
+    expect(directoryOption(w)).toBeUndefined();
+    expect(w.find(".auth-directory-hint").exists()).toBe(false);
+    await w.find(".auth-btn-allow").trigger("click");
+    expect(respond).toHaveBeenCalledWith("req-1", true, "once", undefined);
+  });
+});
+
+describe.each([
+  { label: "内联授权卡", background: false, prefix: "auth" },
+  { label: "后台授权通知", background: true, prefix: "notice" },
+])("$label 真实路径展示", ({ background, prefix }) => {
+  it("单路径同时显示原请求与链接的外部实际位置", async () => {
+    const w = mountRequest(request({
+      tool_name: "write_file", file_path: "D:/external/output.txt", directory_path: "D:/external",
+      paths: [{ key: "path", path: "D:/workspace/link/output.txt", resolved_path: "D:/external/output.txt", requires_approval: true }],
+    }), background);
+    const row = w.find(`.${prefix}-path-row`);
+    expect(w.findAll(`.${prefix}-path-row`)).toHaveLength(1);
+    expect(row.find(`.${prefix}-path-value`).text()).toBe("D:/workspace/link/output.txt");
+    expect(row.find(`.${prefix}-resolved-path`).text()).toContain("实际位置：");
+    expect(row.find(`.${prefix}-resolved-path .${prefix}-path-value`).text()).toBe("D:/external/output.txt");
+    expect(row.find(`.${prefix}-path-status`).text()).toBe("待授权");
+    if (!background) {
+      expect(directoryOption(w).attributes("title")).toBe("D:/external");
+      await directoryOption(w).trigger("click");
+      expect(w.find(".auth-directory-hint code").text()).toBe("D:/external");
+      expect(w.find(".auth-directory-hint").text()).not.toContain("D:/workspace/link");
+    }
+  });
+
+  it("多路径逐条展示真实位置与各自授权状态", () => {
+    const w = mountRequest(request({
+      file_path: "D:/external/output.txt", directory_path: "D:/external",
+      paths: [
+        { key: "source", path: "D:/workspace/source-link/input.txt", resolved_path: "D:/trusted/input.txt", requires_approval: false },
+        { key: "destination", path: "D:/workspace/target-link/output.txt", resolved_path: "D:/external/output.txt", requires_approval: true },
+      ],
+    }), background);
+    const rows = w.findAll(`.${prefix}-path-row`);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.find(`.${prefix}-path-value`).text())).toEqual(["D:/workspace/source-link/input.txt", "D:/workspace/target-link/output.txt"]);
+    expect(rows.map((r) => r.find(`.${prefix}-resolved-path .${prefix}-path-value`).text())).toEqual(["D:/trusted/input.txt", "D:/external/output.txt"]);
+    expect(rows.map((r) => r.find(`.${prefix}-path-status`).text())).toEqual(["已授权", "待授权"]);
+  });
+
+  it("紧凑单路径优先显示 paths 中的用户请求，不被 file_path 替代", () => {
+    const w = mountRequest(request({
+      paths: [{ key: "path", path: "D:/requested/output.txt", requires_approval: true }],
+    }), background);
+    expect(w.find(`.${prefix}-path`).text()).toBe("D:/requested/output.txt");
   });
 });
 

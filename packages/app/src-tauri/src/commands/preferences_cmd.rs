@@ -27,6 +27,9 @@ pub async fn set_preference(
     key: String,
     value: String,
 ) -> AppResult<()> {
+    if key == crate::harness::router_config::GLOBAL_PROFILE_KEY {
+        return crate::harness::router_config::set_global(pool.inner(), &value).await;
+    }
     repo::preferences::set(pool.inner(), &key, &value).await
 }
 

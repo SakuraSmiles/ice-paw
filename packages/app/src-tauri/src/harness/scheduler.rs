@@ -25,7 +25,7 @@
 //!
 //! - 任务级最小触发间隔 [`MIN_INTERVAL_MINUTES`]（10 分钟，interval 档创建/更新时
 //!   钳制——防误配分钟级连跑风暴）；
-//! - 全局并发 1（单 scheduler 循环串行）；
+//! - 定时扫描循环内串行；同一任务跨手动、定时和补跑入口互斥，旧到期项不重放；
 //! - 预检失败（agent 配置/provider 创建等）在调度触发下也记 error run 并推进
 //!   next_run——坏任务不每分钟重试；手动触发则 Err 回显给用户。
 
@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::commands::agent_cmd::AgentCmd;
 use crate::db::models::ScheduledTaskRow;
-use crate::db::repo::{conversation, task};
+use crate::db::repo::task;
 use crate::error::{AppError, AppResult};
 use crate::harness::chat_state::ChatState;
 use crate::harness::provider;
@@ -47,6 +47,10 @@ use crate::harness::session_runner::{self, AgentTurnInput, TurnEnv, TurnSummary}
 use crate::infra::protocol::ContentBlock;
 
 mod authorization;
+pub mod editing;
+mod execution_guard;
+
+use execution_guard::{Admission, ClaimedTask, Trigger};
 
 /// 调度 tick 周期。
 pub const TICK: Duration = Duration::from_secs(60);
@@ -231,8 +235,10 @@ use crate::db::repo::task::fmt_store;
 pub enum ExecOutcome {
     /// 回合已发起并完成（run 行已落终态）
     Ran,
-    /// 载体会话正忙（调度触发 = 下轮重试；手动触发应提示用户）
+    /// 任务或载体会话正忙（调度触发下轮重试；手动触发同步提示）。
     Busy,
+    /// 自动触发快照已失效，或 boot 按当前 skip 政策完成顺延。
+    Skipped,
 }
 
 /// 执行记录与自动转发共用同一个终态判定，收到完成信号不等于任务成功。
@@ -359,61 +365,38 @@ async fn record_completion(
     Ok(())
 }
 
-/// 懒建载体会话：配置了转发则挂目标同项目（MA-3 项目边界适配，见模块头）。
-async fn ensure_target_conv(
-    pool: &SqlitePool,
+/// 自动入口：先按任务 ID 占用，再验证扫描时的到期项仍有效。
+async fn execute_task(
     app: &AppHandle,
-    t: &ScheduledTaskRow,
-) -> AppResult<crate::db::models::ConversationRow> {
-    if let Some(cid) = &t.target_conv_id {
-        match conversation::get_by_id(pool, cid).await {
-            Ok(conv) => return Ok(conv),
-            // 载体会话被用户删除 → 重建（同名同项目/散落），回写新 id
-            Err(crate::error::AppError::NotFound { .. }) => {}
-            Err(e) => return Err(e),
+    pool: &SqlitePool,
+    snapshot: &ScheduledTaskRow,
+    trigger: Trigger,
+) -> AppResult<ExecOutcome> {
+    match execution_guard::admit(pool, execution_guard::global(), &snapshot.id, trigger).await? {
+        Admission::Busy => {
+            tracing::info!(target: "ice_paw.scheduler", task_id = %snapshot.id,
+                "任务正在准备或执行，本次自动触发跳过，计划保持不变");
+            Ok(ExecOutcome::Busy)
         }
+        Admission::Skipped => {
+            tracing::info!(target: "ice_paw.scheduler", task_id = %snapshot.id,
+                "任务已删除、停用或到期计划已变，本次旧触发不再执行");
+            Ok(ExecOutcome::Skipped)
+        }
+        Admission::Ready(claimed) => execute_claimed(app, pool, claimed, &mut None).await,
     }
-    let project_id = match &t.deliver_to_conv_id {
-        Some(dst) => match conversation::get_by_id(pool, dst).await {
-            Ok(c) => c.project_id,
-            // 转发目标不存在 → 散落载体（投递期会诚实报错并记入 run）
-            Err(_) => None,
-        },
-        None => None,
-    };
-    let conv_id = Uuid::new_v4().to_string();
-    let conv = conversation::create(
-        pool,
-        &conv_id,
-        &crate::db::models::NewConversation {
-            agent_id: t.agent_id.clone(),
-            title: Some(t.name.clone()),
-            project_id,
-            kind: Some("chat".into()),
-            initiator_agent_id: None,
-            parent_conversation_id: None,
-            auto_approve: None,
-        },
-    )
-    .await?;
-    sqlx::query("UPDATE scheduled_tasks SET target_conv_id = ?, updated_at = datetime('now','localtime') WHERE id = ?")
-        .bind(&conv_id)
-        .bind(&t.id)
-        .execute(pool)
-        .await?;
-    let _ = app;
-    Ok(conv)
 }
 
-/// 执行一个任务回合。`scheduled = true`（调度/补跑触发）会推进 next_run；
-/// 手动触发（false）不动计划（只记 run + last_run_at 不更新——last_run 表述
-/// 的是计划执行语义，手动跑不算）。
-pub async fn execute_task(
+/// 同一任务的占用持续到结果记录、计划推进和转发全部结束。
+/// 手动入口在运行记录落库后应答，不必等待整个模型回合。
+async fn execute_claimed(
     app: &AppHandle,
     pool: &SqlitePool,
-    t: &ScheduledTaskRow,
-    scheduled: bool,
+    claimed: Box<ClaimedTask>,
+    accepted: &mut Option<tokio::sync::oneshot::Sender<AppResult<()>>>,
 ) -> AppResult<ExecOutcome> {
+    let t = &claimed.task;
+    let scheduled = claimed.trigger.scheduled();
     let spec = match parse_spec(&t.schedule_kind, &t.schedule_data) {
         Ok(s) => s,
         Err(e) => {
@@ -430,6 +413,23 @@ pub async fn execute_task(
             return Err(e);
         }
     };
+
+    // boot skip 也持有同一任务占用，并消费锁内重读的 miss_policy。
+    if matches!(claimed.trigger, Trigger::Boot { .. }) && t.miss_policy == "skip" {
+        let next = next_run_after(&spec, Local::now()).map(fmt_store);
+        if task::schedule_next_if_current(pool, t, next.as_deref(), next.is_none().then_some(0))
+            .await?
+        {
+            if let Some(conv_id) = &t.target_conv_id {
+                let run_id = Uuid::new_v4().to_string();
+                task::insert_run(pool, &run_id, &t.id, conv_id).await?;
+                task::finish_run(pool, &run_id, "missed", None, None).await?;
+            }
+            tracing::info!(target: "ice_paw.scheduler", task_id = %t.id,
+                "错过任务按最新 skip 政策顺延");
+        }
+        return Ok(ExecOutcome::Skipped);
+    }
 
     // --- 预检：agent 凭据 + provider（同 inbox 消费模型；失败不静默） ---
     let pre = async {
@@ -469,7 +469,7 @@ pub async fn execute_task(
     };
 
     // --- 载体会话 + 单写者仲裁（忙 = 下轮重试，不算执行过） ---
-    let conv = ensure_target_conv(pool, app, t).await?;
+    let conv = task::ensure_target_conversation(pool, t).await?;
     let chat_state = app.state::<ChatState>().inner().clone();
     let Ok(cancel_token) = chat_state.start(&conv.id) else {
         return Ok(ExecOutcome::Busy);
@@ -497,6 +497,9 @@ pub async fn execute_task(
     // --- 执行记录（running；载体会话已确定） ---
     let run_id = Uuid::new_v4().to_string();
     task::insert_run(pool, &run_id, &t.id, &conv.id).await?;
+    if let Some(accepted) = accepted.take() {
+        let _ = accepted.send(Ok(()));
+    }
 
     // --- 任务回合：双块物化（标注 + 正文），run_agent_turn 全链路 ---
     // content_text = prompt 原文（检索面即用户意图——relevance_query None 回落
@@ -575,7 +578,7 @@ pub async fn execute_task(
     // 发起成功：注销责任移交 loop 的 RAII 守卫
     scopeguard::ScopeGuard::into_inner(cancel_guard);
 
-    // --- 同步等完成（调度循环串行 = 全局并发 1；手动触发整函数被 spawn） ---
+    // --- 同步等完成，任务级占用继续持有至收尾结束 ---
     let completion = match done_rx.await {
         Ok(summary) => TaskCompletion::from_summary(summary, cancel_token.is_cancelled()),
         Err(_) => TaskCompletion::signal_lost(),
@@ -622,13 +625,18 @@ fn spec_placeholder(kind: &str, data: &str) -> SchedSpec {
 
 /// 推进调度：once → 完成禁用；其余 → 下一个时点。last_run_at 一并落。
 async fn advance_schedule(pool: &SqlitePool, t: &ScheduledTaskRow, spec: &SchedSpec) {
-    match next_run_after(spec, Local::now()) {
-        Some(next) => {
-            let _ = task::schedule_next(pool, &t.id, Some(&fmt_store(next)), None).await;
+    let next = next_run_after(spec, Local::now()).map(fmt_store);
+    match task::schedule_next_if_current(pool, t, next.as_deref(), next.is_none().then_some(0))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(target: "ice_paw.scheduler", task_id = %t.id,
+                "执行期间任务计划已变，保留当前设置，不覆盖为旧计划");
         }
-        None => {
-            // 一次性任务完成：禁用 + next_run 置空（不删——执行日志保留）
-            let _ = task::schedule_next(pool, &t.id, None, Some(0)).await;
+        Err(error) => {
+            tracing::error!(target: "ice_paw.scheduler", task_id = %t.id, %error,
+                "定时任务计划推进失败");
         }
     }
 }
@@ -648,7 +656,7 @@ async fn record_error_run(
 // 调度循环 + boot 扫尾
 // =========================================================================
 
-/// tick 扫描并串行执行 due 任务（单循环 = 全局并发 1）。撞忙任务不动 next_run，
+/// tick 扫描并串行执行 due 任务。撞忙任务不动 next_run，
 /// 下一轮自然重试。
 async fn sweep_due(app: &AppHandle, pool: &SqlitePool) {
     let now = task::utc_now_str();
@@ -660,13 +668,22 @@ async fn sweep_due(app: &AppHandle, pool: &SqlitePool) {
         }
     };
     for t in due {
-        match execute_task(app, pool, &t, true).await {
-            Ok(ExecOutcome::Ran) => {}
+        match execute_task(
+            app,
+            pool,
+            &t,
+            Trigger::Scheduled {
+                due_at: t.next_run.clone(),
+            },
+        )
+        .await
+        {
+            Ok(ExecOutcome::Ran | ExecOutcome::Skipped) => {}
             Ok(ExecOutcome::Busy) => {
                 tracing::info!(
                     target: "ice_paw.scheduler",
                     task = %t.name,
-                    "载体会话正忙，本轮跳过（下一 tick 重试）"
+                    "任务或载体会话正忙，本轮跳过（下一 tick 重试）"
                 );
             }
             Err(e) => {
@@ -705,58 +722,71 @@ pub fn spawn_boot_sweep(app: AppHandle, pool: SqlitePool) {
         }
         tracing::info!(target: "ice_paw.scheduler", "boot 扫尾：{} 个错过的定时任务", due.len());
         for t in due {
-            if t.miss_policy == "skip" {
-                // 顺延到未来首个时点 + missed 留痕（诚实：错过的次数可查）
-                if let Ok(spec) = parse_spec(&t.schedule_kind, &t.schedule_data) {
-                    if let Some(next) = next_run_after(&spec, Local::now()) {
-                        let _ =
-                            task::schedule_next(&pool, &t.id, Some(&fmt_store(next)), None).await;
-                    } else {
-                        let _ = task::schedule_next(&pool, &t.id, None, Some(0)).await;
-                    }
-                }
-                let run_id = Uuid::new_v4().to_string();
-                if let Some(conv_id) = &t.target_conv_id {
-                    let _ = task::insert_run(&pool, &run_id, &t.id, conv_id).await;
-                    let _ = task::finish_run(&pool, &run_id, "missed", None, None).await;
-                }
-                tracing::info!(target: "ice_paw.scheduler", task = %t.name, "错过任务按 skip 顺延");
-            } else {
-                tracing::info!(target: "ice_paw.scheduler", task = %t.name, "错过任务补跑一次（run_once）");
-                let _ = execute_task(&app, &pool, &t, true).await;
+            if let Err(error) = execute_task(
+                &app,
+                &pool,
+                &t,
+                Trigger::Boot {
+                    due_at: t.next_run.clone(),
+                },
+            )
+            .await
+            {
+                tracing::warn!(target: "ice_paw.scheduler", task_id = %t.id, %error,
+                    "启动补跑处理失败");
             }
         }
     });
 }
 
-/// 手动触发（命令层入口）：fire-and-forget，不动调度计划。
-pub fn run_now(app: AppHandle, pool: SqlitePool, task_id: String) {
+fn manual_busy_error() -> AppError {
+    AppError::Validation(
+        "任务无法立即运行：任务正在准备、执行或收尾，或执行会话正在生成。请等待当前运行结束后重试；定时计划保持不变。".into(),
+    )
+}
+
+/// 手动入口先占用任务；同一占用移交后台，直到完整执行结束才释放。
+/// 等待“已接受”信号，使预检失败和会话撞忙也能同步回显给用户。
+pub async fn run_now(app: AppHandle, pool: SqlitePool, task_id: String) -> AppResult<()> {
+    let claimed =
+        match execution_guard::admit(&pool, execution_guard::global(), &task_id, Trigger::Manual)
+            .await?
+        {
+            Admission::Ready(claimed) => claimed,
+            Admission::Busy => return Err(manual_busy_error()),
+            Admission::Skipped => {
+                return Err(AppError::NotFound {
+                    resource: "scheduled_task",
+                    id: task_id,
+                })
+            }
+        };
+    let (tx, rx) = tokio::sync::oneshot::channel();
     tauri::async_runtime::spawn(async move {
-        match task::get_by_id(&pool, &task_id).await {
-            Ok(Some(t)) => match execute_task(&app, &pool, &t, false).await {
-                // 2026-10-08 P1：撞忙至少留痕（命令层 run_scheduled_task_now 已做
-                // 同步预检，此处是预检窗口外撞忙的兜底——无 run 记录是预期：
-                // 任务不算执行过，调度计划不动）
-                Ok(ExecOutcome::Busy) => {
-                    tracing::warn!(
-                        target: "ice_paw.scheduler",
-                        task = %t.name,
-                        "手动触发撞忙：载体会话在途，本次未执行（无 run 记录）"
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(target: "ice_paw.scheduler", "手动触发失败: {e}");
-                }
-            },
-            Ok(None) => {
-                tracing::warn!(target: "ice_paw.scheduler", "手动触发：任务不存在（{task_id}）");
+        let mut accepted = Some(tx);
+        let outcome = execute_claimed(&app, &pool, claimed, &mut accepted).await;
+        if let Some(reply) = accepted {
+            let result = match outcome {
+                Ok(ExecOutcome::Busy) => Err(manual_busy_error()),
+                Ok(ExecOutcome::Skipped) => Err(AppError::Validation(
+                    "任务未执行：任务状态已改变。请刷新任务列表后重试。".into(),
+                )),
+                Ok(ExecOutcome::Ran) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &result {
+                tracing::warn!(target: "ice_paw.scheduler", %task_id, %error,
+                    "手动任务未能发起");
             }
-            Err(e) => {
-                tracing::warn!(target: "ice_paw.scheduler", "手动触发读取任务失败: {e}");
-            }
+            let _ = reply.send(result);
+        } else if let Err(error) = outcome {
+            tracing::warn!(target: "ice_paw.scheduler", %task_id, %error,
+                "手动任务执行失败");
         }
     });
+    rx.await.map_err(|_| {
+        AppError::Internal("任务未确认发起：启动结果通道已关闭。请查看执行记录后重试。".into())
+    })?
 }
 
 // =========================================================================

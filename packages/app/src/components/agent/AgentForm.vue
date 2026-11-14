@@ -33,12 +33,15 @@ import { msgOf, stripInvokePrefix } from "../../utils/errors";
 
 const props = defineProps<{
   agent: Agent | null;
+  configReloading?: boolean;
+  configReloadError?: string;
 }>();
 
 const emit = defineEmits<{
   saved: [agent: Agent];
   cancel: [];
   delete: [agent: Agent];
+  "reload-config": [];
 }>();
 
 const isEdit = computed(() => !!props.agent);
@@ -332,11 +335,21 @@ function onModelSelect(item: ComboboxItem) {
 const saving = ref(false);
 
 /** 配置目录由后端确定；工作区草稿变更不影响配置入口或风格预设。 */
+const configIssue = computed(() => props.agent?.config_issue ?? null);
 const agentYamlPath = computed(() => {
+  if (configIssue.value?.path) return configIssue.value.path;
   const dir = props.agent?.config_dir?.trim();
   return dir ? `${dir.replace(/\\/g, "/").replace(/\/+$/, "")}/agent.yaml` : null;
 });
-const hasFileConfig = computed(() => !!agentYamlPath.value && !!props.agent?.config_from_file);
+const hasFileConfig = computed(() => !!agentYamlPath.value && !!props.agent?.config_from_file && !configIssue.value);
+const configIssueLocation = computed(() => {
+  const issue = configIssue.value;
+  if (!issue) return "";
+  return [
+    issue.line != null ? `第 ${issue.line} 行` : "",
+    issue.column != null ? `第 ${issue.column} 列` : "",
+  ].filter(Boolean).join("，");
+});
 const openingYaml = ref(false);
 const yamlOpenError = ref("");
 
@@ -1001,6 +1014,13 @@ function confirmDelete() {
           </button>
         </div>
         <p class="field-hint">文件与命令的默认执行目录；项目会话优先使用项目工作区。更换工作区不会移动 Agent 配置。</p>
+        <div v-if="configIssue" class="config-issue" role="alert">
+          <p class="config-issue-title">{{ configIssue.kind === "parse" ? "配置解析失败" : "配置读取失败" }}</p>
+          <p>{{ configIssue.message }}</p>
+          <p class="config-issue-path">文件：<code>{{ configIssue.path }}</code></p>
+          <p v-if="configIssueLocation" class="config-issue-location">位置：{{ configIssueLocation }}</p>
+          <p>此 Agent 暂不能开始新回合，正在运行的回合不受影响。修复文件后，点击「重新加载配置」。</p>
+        </div>
         <div class="config-actions">
           <button
             v-if="isEdit && agentYamlPath"
@@ -1013,6 +1033,13 @@ function confirmDelete() {
             <FileCode2 :size="14" />
             {{ openingYaml ? "打开中…" : "打开 agent.yaml" }}
           </button>
+          <button
+            v-if="isEdit"
+            type="button"
+            class="ws-preset-btn config-reload-btn"
+            :disabled="configReloading"
+            @click="emit('reload-config')"
+          >{{ configReloading ? "重新加载中…" : "重新加载配置" }}</button>
           <span v-if="hasFileConfig" class="ws-badge">配置已加载</span>
           <!-- 风格预设入口（创建/编辑两用；创建态选中随保存写入，编辑态选档即写 yaml） -->
           <button
@@ -1028,6 +1055,7 @@ function confirmDelete() {
           >{{ selectedPreset ? `风格 · ${selectedPreset.name}` : "风格预设" }}</button>
         </div>
         <p v-if="yamlOpenError" class="field-hint config-error" role="alert">{{ yamlOpenError }}</p>
+        <p v-if="configReloadError" class="field-hint config-error" role="alert">重新加载配置失败：{{ configReloadError }}。请检查后重试。</p>
         <p v-if="presetDone" class="field-hint preset-done">{{ presetDone }}</p>
         <p class="field-hint">Agent 配置保存在独立目录，<code>agent.yaml</code> 用于配置 system_prompt、temperature 等。</p>
       </div>
@@ -1663,6 +1691,21 @@ function confirmDelete() {
 .field-hint.config-error {
   color: var(--ip-danger-text);
 }
+.config-issue {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ip-spacing-2);
+  padding: var(--ip-spacing-3);
+  border: 1px solid var(--ip-danger-border);
+  border-radius: var(--ip-radius-sm);
+  background: var(--ip-danger-bg);
+  color: var(--ip-danger-text);
+  font-size: var(--ip-text-body-sm-size);
+}
+.config-issue p { margin: 0; }
+.config-issue-title { font-weight: var(--ip-font-weight-semibold); }
+.config-issue-path { overflow-wrap: anywhere; }
+.config-issue-path code { font-family: var(--ip-font-mono); }
 /* 风格预设入口（弹层 Teleport 到 body） */
 .ws-preset-btn {
   height: 22px;

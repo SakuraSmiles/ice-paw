@@ -199,6 +199,9 @@ function selectRow(row: TrajectoryRow) {
 // 老用户存过的宽度弃用一次（回默认 420），不值得为一次性迁移写兼容读。
 const {
   width: inspWidth,
+  minWidth: inspMinWidth,
+  maxWidth: inspMaxWidth,
+  resizeByKeyboard: resizeInspByKeyboard,
   dragging: inspDragging,
   startDrag: onInspResizeStart,
   reset: resetInspWidth,
@@ -470,11 +473,16 @@ onBeforeUnmount(() => {
       <template v-if="selectedRow">
         <PanelResizeHandle
           flow="inline"
+          label="调整会话轨迹检查器宽度"
+          :min="inspMinWidth"
+          :max="inspMaxWidth"
+          :value="inspWidth"
           :class="{ 'insp-resizing': inspDragging }"
           @dragstart="onInspResizeStart"
           @reset="resetInspWidth"
+          @resizekey="resizeInspByKeyboard"
         />
-        <TrajectoryInspector :row="selectedRow" :style="{ width: `${inspWidth}px` }" @close="selectedRow = null" />
+        <TrajectoryInspector :row="selectedRow" :style="{ width: `${inspWidth}px` }" @close="selectedRow = null" @open-conversation="chat.openConversationAtTrajectory" />
       </template>
     </div>
 

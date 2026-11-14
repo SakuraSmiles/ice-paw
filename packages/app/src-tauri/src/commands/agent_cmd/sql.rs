@@ -38,6 +38,42 @@ pub struct SqlAgentCmd {
     pool: SqlitePool,
 }
 
+/// This command is an ordinary Agent deletion entry. Project-wide explicit
+/// data disposal owns its separate repository transaction and does not use it.
+async fn ensure_agent_deletable(pool: &SqlitePool, agent_id: &str) -> AppResult<()> {
+    let row = repo::agent::get_by_id(pool, agent_id).await?;
+    if row.agent_kind == "router" {
+        return Err(AppError::Validation(
+            "无法删除 Router 系统 Agent：删除会连带清除项目的调度审计记录。请保留此系统实体；如需删除整个项目及其数据，请从项目删除入口操作。".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve live channel rows before the member FK cascades. This is a storage
+/// projection repair only: historical roles and coordinator events stay intact.
+async fn preserve_channel_projections(pool: &SqlitePool, agent_id: &str) -> AppResult<()> {
+    let channels = repo::conversation::channels_coordinated_by(pool, agent_id).await?;
+    for channel in channels {
+        let Some(project_id) = channel.project_id.as_deref() else {
+            continue;
+        };
+        let members = repo::project::list_member_profiles(pool, project_id).await?;
+        let Some(successor) = members.iter().find(|member| member.agent_id != agent_id) else {
+            let project_name = repo::project::get_by_id(pool, project_id).await?.name;
+            return Err(AppError::Validation(format!(
+                "无法删除 Agent：它是频道「{}」的最后成员，删除会连带清除频道记录。请先为项目「{}」添加其他成员，或从项目删除入口明确处置整个项目的数据。",
+                channel.title, project_name,
+            )));
+        };
+        repo::conversation::set_conversation_agent(pool, &channel.id, &successor.agent_id).await?;
+        tracing::info!(target: "ice_paw.agent", channel_id = %channel.id,
+            previous_agent_id = %agent_id, replacement_agent_id = %successor.agent_id,
+            "Agent 删除前重绑频道关联成员，保留频道记录");
+    }
+    Ok(())
+}
+
 impl SqlAgentCmd {
     pub fn new(app: AppHandle, pool: SqlitePool) -> Self {
         Self { app, pool }
@@ -89,7 +125,7 @@ impl SqlAgentCmd {
             !provider_requires_key(&row.provider)
                 || crypto::has_api_key(&self.app, &row.api_key_ref).unwrap_or(false)
         };
-        let mut agent = Agent::from_row_with_file_config(row);
+        let mut agent = Agent::from_row_with_file_config(row).await;
         agent.has_api_key = has_api_key;
         agent
     }
@@ -133,7 +169,10 @@ impl AgentCmd for SqlAgentCmd {
         // 同时提取 hooks 与 word_style_profile（两者不进 DB，纯文件，不参与
         // apply_to_row 的字段覆盖）。
         let (hooks, word_style_profile): (HookConfig, Option<String>) =
-            match agent.load_file_config() {
+            match agent.load_file_config().await.map_err(|issue| {
+                issue.log(agent_id);
+                issue.into_app_error()
+            })? {
                 Some(file_cfg) => {
                     let h = file_cfg.hooks.clone().unwrap_or_default();
                     let w = file_cfg
@@ -538,59 +577,9 @@ impl AgentCmd for SqlAgentCmd {
     }
 
     async fn delete(&self, agent_id: &str) -> AppResult<()> {
-        // 频道 v1 删除守卫：conversations.agent_id 是 ON DELETE CASCADE——agent
-        // 是活跃频道（kind='channel' 且未归档）的投影时，删除会连带删掉整个
-        // 频道对话流。先迁移投影给「joined_at 最早的剩余成员」（选举平票同款
-        // 基准序）+ role 置 coordinator（统筹者真相源），换帅事实记
-        // channel_coordinator(failed-over) 事件；无剩余成员 → 拒删三段式。
-        // 归档频道不在守卫面：项目已删无候选可迁，随 CASCADE 消失（边缘路径，
-        // 边界披露见 CLAUDE.md 频道节）。
-        let channels = repo::conversation::channels_coordinated_by(&self.pool, agent_id).await?;
-        for ch in channels {
-            let Some(pid) = ch.project_id.clone() else {
-                continue; // 散落频道不该存在（ensure 只建挂项目的），防御性跳过
-            };
-            let remaining: Vec<repo::project::ProjectMemberProfile> =
-                repo::project::list_member_profiles(&self.pool, &pid)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|m| m.agent_id != agent_id)
-                    .collect();
-            let Some(successor) = remaining.first() else {
-                let proj_name = repo::project::get_by_id(&self.pool, &pid)
-                    .await
-                    .map(|p| p.name)
-                    .unwrap_or_else(|_| pid.clone());
-                return Err(AppError::Validation(format!(
-                    "无法删除：该 agent 是频道「{}」的最后成员，删除会连带删除整个频道对话。\
-                     请先为项目「{}」添加其他成员（频道将自动迁移给最早加入的成员），\
-                     或先删除频道所在项目",
-                    ch.title, proj_name
-                )));
-            };
-            repo::project::set_member_role(&self.pool, &pid, &successor.agent_id, "coordinator")
-                .await?;
-            repo::conversation::set_conversation_agent(&self.pool, &ch.id, &successor.agent_id)
-                .await?;
-            crate::harness::event_log::log_channel_coordinator(
-                &self.pool,
-                &crate::harness::event_log::EventCtx::new(&ch.id, "", &successor.agent_id),
-                &crate::harness::event_log::ChannelCoordinatorPayload {
-                    v: 1,
-                    action: "failed-over".into(),
-                    agent_id: Some(successor.agent_id.clone()),
-                    reason: Some("统筹者 agent 被删除，自动迁移给最早加入的剩余成员".to_string()),
-                },
-            )
-            .await;
-            tracing::info!(
-                target: "ice_paw.agent",
-                "频道「{}」统筹者迁移（agent 删除守卫）: {agent_id} → {}",
-                ch.title,
-                successor.agent_id
-            );
-        }
+        // Reject before FK projection repair, watcher cleanup or vault writes.
+        ensure_agent_deletable(&self.pool, agent_id).await?;
+        preserve_channel_projections(&self.pool, agent_id).await?;
         // 取消 watcher 监听（删 KB 数据前查 KB 行拿 directory；级联删除后查不到）。
         if let (Some(wm), Some(kb)) = (self.watcher(), self.agent_kb(agent_id).await) {
             wm.remove_watch(&kb.directory);
@@ -609,5 +598,171 @@ impl AgentCmd for SqlAgentCmd {
             tracing::warn!(target: "ice_paw.agent", "清理 agent {agent_id} memories 失败: {e}");
         }
         repo::agent::delete(&self.pool, agent_id).await
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    async fn pool() -> SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(":memory:")
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!("./src/db/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        for (id, agent_kind, conversation_kind) in [
+            ("router", "router", "router"),
+            ("normal", "standard", "chat"),
+        ] {
+            sqlx::query("INSERT INTO agents (id,name,provider,model,api_key_ref,agent_kind) VALUES (?,?,'mock','mock',?,?)")
+                .bind(id).bind(id).bind(id).bind(agent_kind).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO conversations (id,agent_id,title,kind) VALUES (?,?,?,?)")
+                .bind(id)
+                .bind(id)
+                .bind(id)
+                .bind(conversation_kind)
+                .execute(&pool)
+                .await
+                .unwrap();
+            repo::session_event::append(
+                &pool,
+                id,
+                "router_decision",
+                &format!("agent:{id}"),
+                Some("turn"),
+                None,
+                r#"{"v":1,"reason":"existing audit fact"}"#,
+            )
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn router_agent_delete_guard_preserves_existing_audit_stream() {
+        let pool = pool().await;
+        let before: Vec<(i64, String)> =
+            sqlx::query_as("SELECT seq,payload FROM session_events WHERE session_id = 'router'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let result = ensure_agent_deletable(&pool, "router").await;
+        assert!(
+            matches!(result, Err(AppError::Validation(ref message)) if message.contains("Router 系统 Agent"))
+        );
+        assert!(repo::agent::get_by_id(&pool, "router").await.is_ok());
+        assert!(repo::conversation::get_by_id(&pool, "router").await.is_ok());
+        let after: Vec<(i64, String)> =
+            sqlx::query_as("SELECT seq,payload FROM session_events WHERE session_id = 'router'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(after.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_agent_still_passes_guard_and_keeps_existing_delete_semantics() {
+        let pool = pool().await;
+        ensure_agent_deletable(&pool, "normal").await.unwrap();
+        repo::agent::delete(&pool, "normal").await.unwrap();
+        assert!(repo::agent::get_by_id(&pool, "normal").await.is_err());
+        assert!(repo::conversation::get_by_id(&pool, "normal")
+            .await
+            .is_err());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = 'normal'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "ordinary deletion retains its existing cascade behavior"
+        );
+        ensure_agent_deletable(&pool, "missing").await.unwrap_err();
+        assert!(repo::agent::get_by_id(&pool, "router").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deleting_member_rebinds_channel_without_changing_roles_or_coordinator_history() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO agents (id,name,provider,model,api_key_ref) VALUES ('replacement','replacement','mock','mock','')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO projects (id,name) VALUES ('project','test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO project_agents (project_id,agent_id,role) VALUES ('project','normal','coordinator'),('project','replacement','member')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id,agent_id,project_id,kind,router_mode) VALUES ('channel','normal','project','channel',1)")
+            .execute(&pool).await.unwrap();
+        repo::session_event::append(
+            &pool,
+            "channel",
+            "channel_coordinator",
+            "agent:normal",
+            Some("old-election"),
+            None,
+            r#"{"v":1,"action":"appointed","agent_id":"normal"}"#,
+        )
+        .await
+        .unwrap();
+        let before = repo::session_event::list_by_session(&pool, "channel", None)
+            .await
+            .unwrap();
+        preserve_channel_projections(&pool, "normal").await.unwrap();
+        repo::agent::delete(&pool, "normal").await.unwrap();
+        let channel = repo::conversation::get_by_id(&pool, "channel")
+            .await
+            .unwrap();
+        assert_eq!(channel.agent_id, "replacement");
+        assert_eq!(channel.router_mode, 1);
+        let members = repo::project::list_member_profiles(&pool, "project")
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            members[0].role, "member",
+            "replacement is a storage FK, not an appointed coordinator"
+        );
+        let after = repo::session_event::list_by_session(&pool, "channel", None)
+            .await
+            .unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            (&after[0].id, after[0].seq, &after[0].payload),
+            (&before[0].id, before[0].seq, &before[0].payload)
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_last_channel_member_still_preserves_channel_data() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO projects (id,name) VALUES ('project','test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO project_agents (project_id,agent_id,role) VALUES ('project','normal','member')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id,agent_id,project_id,kind,router_mode) VALUES ('channel','normal','project','channel',1)")
+            .execute(&pool).await.unwrap();
+        assert!(preserve_channel_projections(&pool, "normal").await.is_err());
+        assert_eq!(
+            repo::conversation::get_by_id(&pool, "channel")
+                .await
+                .unwrap()
+                .agent_id,
+            "normal"
+        );
+        assert!(repo::agent::get_by_id(&pool, "normal").await.is_ok());
     }
 }

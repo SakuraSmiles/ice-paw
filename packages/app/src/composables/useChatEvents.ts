@@ -16,6 +16,7 @@ import { useChatStore } from "../stores/chat";
 import { friendlyError } from "../utils/errors";
 import { formatThinkingMs } from "../utils/format";
 import { notifyApprovalNeeded, notifySelfCheck } from "../utils/systemNotify";
+import { showRouterFailureNotice, clearRouterFailureNotice } from "./useRouterFailureNotice";
 import type {
   ChatStartPayload,
   ChatAssistantStartPayload,
@@ -39,6 +40,9 @@ import type {
   DelegationStartedPayload,
   ChatBudgetPayload,
   ChatModelSwitchedPayload,
+  ChatRouterStatePayload,
+  ChatRouterReportPayload,
+  ChatRouterFailedPayload,
 } from "../types";
 
 export async function useChatEvents(): Promise<() => void> {
@@ -61,6 +65,7 @@ export async function useChatEvents(): Promise<() => void> {
 
   await subscribe<ChatStartPayload>("chat:start", (e) => {
     const cid = e.payload.conversation_id;
+    chat.clearConfigBlocked(cid);
     chat.advancePhase(cid, "chat:start", {});
     // 2026-10-26 分桶：桶置位无条件（后台会话的 start 同样标志「在途」——
     // 侧栏 streamingConvIds / 委派卡兜底都靠它；旧架构靠 chunk 的 bgStreams.set
@@ -68,6 +73,7 @@ export async function useChatEvents(): Promise<() => void> {
     // 回合判据 = 锚 ≠ 本会话，锚由 sendMessage 用户路径独占设置。UI 操作
     // （loadMessages/占位 push/patch）仍按激活过滤。
     const startStream0 = chat.ensureStream(cid);
+    startStream0.routerActive = false; // Router 模式下的 @ 直通仍是普通模型回合。
     startStream0.sending = true;
     if (cid !== chat.activeConvId) return;
     // 外部回合（MA-3 消费 / 委派子会话）：incoming user 行已由后端落库（带来源
@@ -129,6 +135,64 @@ export async function useChatEvents(): Promise<() => void> {
   // 同理——后台会话的活动同样证明「后端还在跑」）。
   await subscribe<ChatProcessingPayload>("chat:processing", () => {
     chat.resetSendTimeout();
+  });
+
+  // Router 只有调度/任务状态，没有模型占位或可冻结的流式回答。
+  await subscribe<ChatRouterStatePayload>("chat:router-state", (e) => {
+    const { conversation_id: cid, active } = e.payload;
+    if (active) {
+      const stream = chat.ensureStream(cid);
+      if (!stream.routerActive) {
+        chat.resetRoundStreaming(cid);
+        chat.clearTurnAnchors(cid);
+        chat.advancePhase(cid, "chat:done", {});
+        chat.advancePhase(cid, "chat:start", {});
+        chat.clearConfigBlocked(cid);
+        stream.round = 0;
+        stream.elapsedMs = 0;
+        stream.switchedTo = null;
+        if (cid === chat.activeConvId) {
+          chat.lastFinishReason = null;
+          chat.lastTurnRounds = null;
+          chat.lastFailedSend = null;
+          void chat.loadMessages(cid);
+        }
+      }
+      stream.routerActive = true;
+      stream.sending = true;
+      stream.sendingConvId = cid;
+      chat.resetSendTimeout(); // 每 15 s 心跳续期，不重置审批/选择相位。
+      return;
+    }
+    const stream = chat.streamOf(cid);
+    // 已进入 @ 直通的普通回合时，迟到的 Router 收尾不得清掉新流。
+    if (stream?.routerActive) {
+      stream.routerActive = false;
+      stream.sending = false;
+      stream.switchedTo = null;
+      chat.advancePhase(cid, "chat:done", {});
+      chat.clearTurnAnchors(cid);
+      chat.resetRoundStreaming(cid);
+      chat.pendingAuthRequests.delete(cid);
+      chat.pendingAskRequests.delete(cid);
+      chat.pendingProposals.delete(cid);
+      if ([...chat.streams.values()].some((s) => s.sending)) chat.resetSendTimeout();
+      else chat.clearSendTimeout();
+    }
+    if (cid === chat.activeConvId && !stream?.sending) void chat.loadMessages(cid);
+  });
+
+  await subscribe<ChatRouterReportPayload>("chat:router-report", (e) => {
+    const cid = e.payload.conversation_id;
+    if (cid !== chat.activeConvId) return;
+    // 补齐新子会话的 parent 边，任务汇报卡才能核验来源并提供跳转。
+    void chat.loadConversations();
+    void chat.loadMessages(cid);
+  });
+
+  await subscribe<ChatRouterFailedPayload>("chat:router-failed", (e) => {
+    // 无法写入 checkpoint 的兜底错误仍需可见；结束由 router-state false 收口。
+    showRouterFailureNotice(e.payload);
   });
 
   // 摘要压缩进行中信号（0.9 阶段提示）：气泡 footer「压缩历史消息中」的驱动。
@@ -411,6 +475,12 @@ export async function useChatEvents(): Promise<() => void> {
     }
   });
 
+  // 消息已保存、下一回合尚未开始：仅展示配置阻塞，不碰正在运行的回合或等待 done。
+  await subscribe<{ conversation_id: string; agent_id: string; message: string }>("chat:config-blocked", (e) => {
+    const { conversation_id, agent_id, message } = e.payload;
+    chat.setConvError(conversation_id, message, "agent.config", agent_id);
+  });
+
   await subscribe<ChatErrorPayload>("chat:error", (e) => {
     const cid = e.payload.conversation_id;
     chat.advancePhase(cid, "chat:error", {});
@@ -607,6 +677,7 @@ export async function useChatEvents(): Promise<() => void> {
 
   /** 拆卸所有已注册的 Tauri 事件监听器 + 审批通知 DOM 监听 + 发送超时（幂等，可重复调用） */
   function destroyEvents() {
+    clearRouterFailureNotice();
     for (const u of unlisteners) u();
     unlisteners.length = 0;
     window.removeEventListener("blur", maybeNotifyPendingApprovals);

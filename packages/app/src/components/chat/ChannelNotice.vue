@@ -13,13 +13,22 @@
 -->
 <script setup lang="ts">
 import { computed } from "vue";
-import { AtSign, Shield, Vote } from "@lucide/vue";
+import { AtSign, Shield, Vote, Network } from "@lucide/vue";
 import { useAgentStore } from "../../stores/agent";
+import { useChatStore } from "../../stores/chat";
 import { timeAgo } from "../../utils/time";
+import { routerDecisionSummary } from "../../utils/routerDecision";
 import type { SessionEvent } from "../../types";
 
 const props = defineProps<{ event: SessionEvent }>();
 const agent = useAgentStore();
+const chat = useChatStore();
+const decision = computed(() => props.event.kind === "router_decision" ? props.event.payload : null);
+const targets = computed(() => decision.value?.phase === "planned" ? [] : decision.value?.targets ?? []);
+function targetName(agentId: string): string {
+  return decision.value?.candidates.find((c) => c.agent_id === agentId)?.name
+    ?? agent.getById(agentId)?.name ?? "任务";
+}
 
 /** 护栏拦截原因词表（与后端 blocked_reason 六值镜像；机理长文不进通知条） */
 const BLOCKED_LABELS: Record<string, string> = {
@@ -32,6 +41,10 @@ const BLOCKED_LABELS: Record<string, string> = {
 };
 
 const kind = computed(() => props.event.kind);
+const migration = computed(() => kind.value === "channel_router_migrated");
+const legacyRecord = computed(() => kind.value === "channel_election" || kind.value === "channel_coordinator"
+  || (props.event.kind === "channel_mention" && (props.event.payload.broadcast === true
+    || props.event.payload.blocked_reason === "coordinator_failed")));
 
 /** agent 名解析（频道成员可能已删——store 查无回退「已退出成员」） */
 function nameOf(agentId: string | null | undefined): string {
@@ -41,6 +54,8 @@ function nameOf(agentId: string | null | undefined): string {
 
 /** 通知主体文案（按 kind 分派；文案克制、无感叹） */
 const text = computed<string>(() => {
+  if (migration.value) return "已启用项目协作。历史消息保留，之前未完成的任务可引用后重新发送继续。";
+  if (decision.value) return routerDecisionSummary(decision.value);
   if (kind.value === "channel_mention") {
     const p = props.event.payload as import("../../types").ChannelMentionPayload;
     if (p.blocked_reason) {
@@ -80,6 +95,7 @@ const text = computed<string>(() => {
 });
 
 const icon = computed(() => {
+  if (decision.value || migration.value) return Network;
   if (kind.value === "channel_mention") return AtSign;
   if (kind.value === "channel_election") return Vote;
   return Shield;
@@ -87,6 +103,9 @@ const icon = computed(() => {
 
 /** 拦截/降级态走中性灰；当选/指定走主色（Crown 只做 icon 变体不引入新色） */
 const tone = computed(() => {
+  if (migration.value) return "info";
+  if (decision.value) return decision.value.phase === "failed" ? "danger"
+    : decision.value.phase === "cancelled" ? "muted" : "info";
   if (kind.value === "channel_mention") {
     const p = props.event.payload as import("../../types").ChannelMentionPayload;
     return p.blocked_reason ? "muted" : "info";
@@ -103,10 +122,25 @@ const timeLabel = computed(() => timeAgo(props.event.created_at));
 </script>
 
 <template>
-  <div :class="['channel-notice', tone]" :title="text">
+  <div :class="['channel-notice', tone, { 'router-notice': decision || migration }]" :title="text">
     <component :is="icon" :size="12" aria-hidden="true" />
+    <span v-if="legacyRecord" class="channel-notice-history">旧版历史</span>
     <span class="channel-notice-text">{{ text }}</span>
-    <span class="channel-notice-time">{{ timeLabel }}</span>
+    <button
+      v-for="target in targets"
+      :key="target.child_conversation_id"
+      class="router-target"
+      type="button"
+      :aria-label="`查看 ${targetName(target.agent_id)} 的任务`"
+      @click="chat.openConversationAtTrajectory(target.child_conversation_id)"
+    >查看 {{ targetName(target.agent_id) }} 的任务</button>
+    <button
+      v-if="decision?.router_conversation_id"
+      class="router-trace"
+      type="button"
+      @click="chat.openConversationAtTrajectory(decision.router_conversation_id)"
+    >查看调度轨迹</button>
+    <span class="channel-notice-time" :title="event.created_at">{{ timeLabel }}</span>
   </div>
 </template>
 
@@ -130,7 +164,21 @@ const timeLabel = computed(() => timeAgo(props.event.created_at));
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .channel-notice.info .channel-notice-text { color: var(--ip-primary-600); }
-.channel-notice-time {
+.channel-notice.danger .channel-notice-text,
+.channel-notice.danger svg { color: var(--ip-danger-text); }
+.router-notice { flex-wrap: wrap; justify-content: flex-start; }
+.router-notice .channel-notice-text { white-space: normal; overflow-wrap: anywhere; }
+.router-target, .router-trace {
+  border: 1px solid var(--ip-color-border-default);
+  border-radius: var(--ip-radius-sm);
+  background: var(--ip-color-bg-primary);
+  color: var(--ip-primary-600);
+  padding: var(--ip-spacing-1) var(--ip-spacing-2);
+  font-size: var(--ip-text-micro-size);
+  cursor: pointer;
+}
+.router-target:hover, .router-trace:hover { background: var(--ip-primary-50); }
+.channel-notice-history, .channel-notice-time {
   flex-shrink: 0;
   font-size: var(--ip-text-micro-size);
   color: var(--ip-color-text-tertiary);

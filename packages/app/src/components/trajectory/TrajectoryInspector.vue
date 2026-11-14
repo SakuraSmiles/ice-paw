@@ -31,10 +31,15 @@ import { formatDate, formatTime } from "../../utils/time";
 import { X, Check } from "@lucide/vue";
 
 const props = defineProps<{ row: TrajectoryRow }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; "open-conversation": [id: string] }>();
 
 const ev = computed(() => (props.row?.type === "event" ? props.row : null));
 const header = computed(() => (props.row?.type === "turn-header" ? props.row : null));
+const routerDecisionP = computed(() => ev.value?.event.kind === "router_decision" ? ev.value.event.payload : null);
+const routerCallP = computed(() => ev.value?.event.kind === "router_model_call" ? ev.value.event.payload : null);
+const routerRequestP = computed(() => ev.value?.event.kind === "router_request_submitted" ? ev.value.event.payload : null);
+const legacyChannelRecord = computed(() => ev.value?.event.kind === "channel_election" || ev.value?.event.kind === "channel_coordinator");
+const channelMigrationP = computed(() => ev.value?.event.kind === "channel_router_migrated" ? ev.value.event.payload : null);
 
 // ---- 类型化载荷（kind 收窄后断言一次，模板零 cast） ----
 const userP = computed(() => (ev.value?.event.kind === "user_message" ? (ev.value.event.payload as UserMessagePayload) : null));
@@ -165,7 +170,7 @@ function prettyJson(s: string | null | undefined): string {
 
 function rawPayload(row: TrajectoryRow): string {
   if (row.type === "event") return JSON.stringify(row.event.payload, null, 2);
-  return JSON.stringify({ context: row.context, ended: row.ended }, null, 2);
+  return JSON.stringify({ context: row.context, ended: row.ended, router_decision: row.router?.decision }, null, 2);
 }
 
 function fullTime(iso: string): string {
@@ -287,7 +292,7 @@ async function copyPayload() {
   <aside class="insp">
     <header class="insp-head">
       <span v-if="ev" class="insp-kind" :class="`ev-${ev.kind}`">{{ ev.label }}</span>
-      <span v-else-if="header" class="insp-kind insp-kind-head">{{ header.turnId ? `第 ${header.turnIndex + 1} 轮` : "纪元前事件" }}</span>
+      <span v-else-if="header" class="insp-kind insp-kind-head">{{ header.special === 'channel-migration' ? '频道升级' : header.special === 'coordinator' ? '旧版历史 · 统筹位变更' : header.special === 'cross' ? '跨会话来件' : header.turnId ? `第 ${header.turnIndex + 1} 轮` : "纪元前事件" }}</span>
       <span v-if="ev" class="insp-meta">#{{ ev.seq }} · {{ ev.event.actor }} · {{ compactTime(ev.createdAt) }}</span>
       <button class="insp-close" title="关闭" @click="emit('close')"><X :size="14" /></button>
     </header>
@@ -328,18 +333,22 @@ async function copyPayload() {
             <div v-if="header.context.context_window != null" class="ikv"><span>上下文窗口</span><b>{{ header.context.context_window }}</b></div>
           </section>
           <section class="isec">
-            <h4 class="isec-title">终止与用量</h4>
+            <h4 class="isec-title">{{ header.special ? '记录信息' : '终止与用量' }}</h4>
             <div class="ikv"><span>起始时间</span><b>{{ fullTime(header.createdAt) }}</b></div>
             <div v-if="header.ended" class="ikv">
               <span>终止原因</span><b>{{ termLabel(header.ended.termination) }}（{{ header.ended.rounds }} 轮）</b>
             </div>
-            <div v-else class="insp-muted">未记录 turn_ended（进行中 / 崩溃未收尾）</div>
+            <template v-if="header.router">
+              <div class="ikv"><span>Router 状态</span><b>{{ header.router.label }}</b></div>
+              <p v-if="header.router.decision.reason" class="router-turn-reason">{{ header.router.decision.reason }}</p>
+            </template>
+            <div v-else-if="!header.special && !header.ended" class="insp-muted">{{ header.legacyChannelHistory ? '旧版历史 · 未记录结束' : '未记录 turn_ended（进行中 / 崩溃未收尾）' }}</div>
             <div v-if="header.ended?.usage" class="ikv">
               <span>Token</span>
               <b>输入 {{ header.ended.usage.prompt_tokens }} · 输出 {{ header.ended.usage.completion_tokens }}<template v-if="header.ended.usage.cached_tokens"> · 缓存 {{ header.ended.usage.cached_tokens }}</template></b>
             </div>
             <div v-if="header.ended?.user_token_count != null" class="ikv"><span>用户消息 token</span><b>{{ header.ended.user_token_count }}</b></div>
-            <div class="ikv"><span>轮次统计</span><b>{{ header.roundCount }} 条回复 · {{ header.toolCount }} 次工具<template v-if="header.errorCount"> · 错误 {{ header.errorCount }}</template></b></div>
+            <div v-if="!header.special" class="ikv"><span>轮次统计</span><b>{{ header.roundCount }} 条回复 · {{ header.toolCount }} 次工具<template v-if="header.errorCount"> · 错误 {{ header.errorCount }}</template></b></div>
             <div v-if="header.turnMs != null" class="ikv"><span>墙钟耗时</span><b>{{ (header.turnMs / 1000).toFixed(1) }} s</b></div>
           </section>
           <!-- ③ 可观测化：本回合 prompt 组成分解 + 逐轮命中（无数据回合不渲染） -->
@@ -459,6 +468,39 @@ async function copyPayload() {
         <section v-else-if="attachP" class="isec">
           <h4 class="isec-title">概览</h4>
           <div class="ikv"><span>附件</span><b>{{ attachP.items?.length ?? 0 }} 个<template v-if="attachP.kind">（{{ attachP.kind }}）</template></b></div>
+        </section>
+
+        <section v-if="routerDecisionP" class="isec">
+          <h4 class="isec-title">Router 调度</h4>
+          <p class="iprev">{{ ev?.summary }}</p>
+          <div class="ikv"><span>决策 ID</span><b class="imono">{{ routerDecisionP.decision_id }}</b></div>
+          <button
+            v-if="routerDecisionP.router_conversation_id" type="button" class="btn-link"
+            @click="emit('open-conversation', routerDecisionP.router_conversation_id)">查看调度轨迹</button>
+          <button type="button" class="btn-link" @click="emit('open-conversation', routerDecisionP.source_conversation_id)">查看来源会话轨迹</button>
+        </section>
+        <section v-if="routerCallP" class="isec">
+          <h4 class="isec-title">Router 模型调用</h4>
+          <p class="iprev">{{ ev?.summary }}</p>
+          <div class="ikv"><span>模型</span><b>{{ routerCallP.provider }} · {{ routerCallP.model }}</b></div>
+          <div class="ikv"><span>决策 ID</span><b class="imono">{{ routerCallP.decision_id }}</b></div>
+          <div class="ikv"><span>调用 ID</span><b class="imono">{{ routerCallP.call_id }}</b></div>
+          <div v-if="routerCallP.duration_ms != null" class="ikv"><span>耗时</span><b>{{ routerCallP.duration_ms }} ms</b></div>
+          <div v-if="routerCallP.usage" class="ikv"><span>用量</span><b>输入 {{ routerCallP.usage.prompt_tokens }} · 输出 {{ routerCallP.usage.completion_tokens }} tok</b></div>
+          <p v-if="routerCallP.error" class="iprev">{{ routerCallP.error }}</p>
+          <p class="insp-muted">实际请求、输出与配置快照保存在原始数据中。</p>
+        </section>
+        <section v-if="routerRequestP" class="isec">
+          <h4 class="isec-title">协作任务转交</h4>
+          <p class="iprev">{{ ev?.summary }}</p>
+          <button type="button" class="btn-link" @click="emit('open-conversation', routerRequestP.origin_conversation_id)">查看来源会话轨迹</button>
+          <button type="button" class="btn-link" @click="emit('open-conversation', routerRequestP.channel_conversation_id)">查看项目协作轨迹</button>
+        </section>
+
+        <section v-if="legacyChannelRecord || channelMigrationP" class="isec">
+          <h4 class="isec-title">{{ channelMigrationP ? '频道升级' : '旧版历史' }}</h4>
+          <p class="router-turn-reason">{{ ev?.summary }}</p>
+          <p v-if="legacyChannelRecord" class="insp-muted">保留当时记录，不代表当前频道仍在选举或由统筹者执行。</p>
         </section>
 
         <!-- 事件元数据（所有事件行通用：关联键 turn_id/message_id 此前只能翻原始 JSON） -->
@@ -848,6 +890,14 @@ async function copyPayload() {
 .isec-sub { margin: 4px 0; font-size: var(--ip-text-caption-size); color: var(--ip-color-text-tertiary); }
 .isec-sub summary { cursor: pointer; padding: 2px 0; }
 .insp-muted { font-size: var(--ip-text-caption-size); color: var(--ip-color-text-disabled); font-style: italic; }
+.router-turn-reason {
+  margin: var(--ip-spacing-2) 0;
+  color: var(--ip-color-text-secondary);
+  font-size: var(--ip-text-caption-size);
+  line-height: var(--ip-line-height-relaxed);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
 
 /* ---- 上下文组成（③ 可观测化）：主色单色条形——身份由行标签承载，不搞多色分类 ---- */
 .ibd-seg, .ibd-round { display: flex; align-items: center; gap: var(--ip-spacing-2_5); padding: 3px 0; }

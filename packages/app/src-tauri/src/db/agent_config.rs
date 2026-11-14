@@ -667,11 +667,16 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("agent.yaml")).unwrap(), bytes);
         assert_eq!(
-            row.load_file_config().unwrap().system_prompt.as_deref(),
+            row.load_file_config()
+                .await
+                .unwrap()
+                .unwrap()
+                .system_prompt
+                .as_deref(),
             Some("retained")
         );
         assert_eq!(
-            Agent::from_row_with_file_config(row).system_prompt,
+            Agent::from_row_with_file_config(row).await.system_prompt,
             "retained"
         );
     }
@@ -788,10 +793,10 @@ mod tests {
         std::fs::write(workspace.join("agent.yaml"), "system_prompt: untrusted").unwrap();
         let mut row = row;
         row.workspace_path = Some(workspace.to_string_lossy().to_string());
-        assert!(row.load_file_config().is_none());
+        assert!(row.load_file_config().await.unwrap().is_none());
         row.config_dir = None;
-        assert!(row.load_file_config().is_none());
-        assert!(!Agent::from_row_with_file_config(row).config_from_file);
+        assert!(row.load_file_config().await.unwrap().is_none());
+        assert!(!Agent::from_row_with_file_config(row).await.config_from_file);
     }
 
     #[test]

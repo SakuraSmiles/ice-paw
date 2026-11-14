@@ -4,6 +4,7 @@ import { ref, watch, onMounted, onUnmounted } from "vue";
 import { useRoute } from "vue-router";
 import Sidebar from "../chat/Sidebar.vue";
 import AuthNoticeStack from "../chat/AuthNoticeStack.vue";
+import RouterFailureNotice from "../chat/RouterFailureNotice.vue";
 import TitleBar from "./TitleBar.vue";
 
 /** 启动入场编排（感官升级批 2）：触发信号 = main.ts finish() 派发的
@@ -38,6 +39,12 @@ onUnmounted(() => {
 
 const route = useRoute();
 
+// 设置壳立即进出：不能等聊天页离场动画结束才挂载菜单、停用隐藏聊天渲染。
+const immediateSettings = ref(route.path.startsWith("/settings"));
+watch(() => route.path, (to, from) => {
+  immediateSettings.value = to.startsWith("/settings") || from.startsWith("/settings");
+});
+
 /** 页级过渡（感官升级批 1）：方向感知——按路由嵌套深度（route.matched
  * 长度）判定前进/后退：跨层跳转（会话→项目列表→项目详情）走侧向滑动
  * 表达层级方向，同层跳转（设置二级页、项目内 tab）保持淡入。
@@ -67,9 +74,8 @@ watch(
       <TitleBar />
       <main class="app-main">
         <router-view v-slot="{ Component }">
-          <!-- 页级过渡（UX #7 + 批 1 方向感知）：out-in 顺序切换（无叠影）；
-               KeepAlive 缓存与滚动位置不受影响 -->
-          <Transition :name="routeTransition" mode="out-in">
+          <!-- 设置导航不等待页面过渡；其余页面保留原有过渡。KeepAlive 继续保留草稿。 -->
+          <Transition :name="routeTransition" :css="!immediateSettings" :mode="immediateSettings ? undefined : 'out-in'">
             <keep-alive>
               <component :is="Component" />
             </keep-alive>
@@ -81,6 +87,7 @@ watch(
 
   <!-- 后台会话授权通知栈（#10 后台分支）：全局挂载，任何页面都可见可跳转 -->
   <AuthNoticeStack />
+  <RouterFailureNotice />
 </template>
 
 <style scoped>

@@ -484,6 +484,13 @@ pub async fn consume_pending(
         .get_with_credentials(&conv.agent_id)
         .await
         .map_err(|e| {
+            super::config_failure::notify_config_blocked(
+                app,
+                &conv.id,
+                &conv.agent_id,
+                &e,
+                "来件已保存并保留在收件箱；该 Agent 本次未运行，修复配置后可再消费。",
+            );
             AppError::Internal(format!(
                 "读取会话 agent（{}）配置/凭据失败: {e}——来件留在收件箱，修复 agent 配置后可再消费",
                 conv.agent_id

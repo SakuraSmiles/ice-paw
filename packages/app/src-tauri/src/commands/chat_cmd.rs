@@ -88,6 +88,13 @@ pub async fn send_message(
     // --- 2. 取会话 + agent + api_key → 创建 provider ---
     // （先于写消息：conv/agent/provider 任一失败都应**不落任何 DB 行**，避免孤儿用户消息。）
     let conv = repo::conversation::get_by_id(pool.inner(), &conv_id).await?;
+    // Router 的系统会话是审计流；从轨迹打开只允许读取，不能经普通聊天入口
+    // 触发模型或工具，也不能先物化用户消息污染审计流。
+    if conv.kind == "router" {
+        return Err(AppError::Validation(
+            "Router 审计会话只读，不能直接发送消息。请在项目频道提交任务。".into(),
+        ));
+    }
     // Y3（批次 Y）：boot 后台 backfill 竞态窗闭合——旧 legacy 会话（有行零
     // 事件）在 boot 扫尾完成前收到首条新消息会永久失去 backfill 资格（真实
     // 事件混入 → mixed_epoch 常驻 + LLM 缺旧行）。发送前按需补跑该会话；
@@ -114,10 +121,16 @@ pub async fn send_message(
     // Steer（1v1 生成中插话）：先快照在途回合令牌，物化用户消息 B 后**点名取消
     // 快照令牌**（不复用 stop——stop 无回合身份：大附件物化超过回合 A 自然收尾
     // 时，迟到的 stop 会误伤已起跑的续跑回合 B，W1 ②），由 steer watcher 在
-    // turn_ended 广播后等静默续跑新回合。用户消息无条件成功——DB 积压为真相源
-    //（与频道 C8「无条件物化」同款）。空闲走下方原路径零改动。
+    // turn_ended 广播后等静默续跑新回合。配置预检通过后才入账；已入账消息以
+    // DB 积压为真相源，后续配置故障不伪装成未发送。空闲走下方原路径零改动。
     if conv.kind == "chat" {
         if let Some(in_flight) = chat_state.token_of(&conv_id) {
+            // 配置已坏时，新插话尚未入账，直接拒绝；不要先停止仍使用有效快照的旧回合。
+            let row = agent_cmd.get(&conv.agent_id).await?;
+            row.load_file_config().await.map_err(|issue| {
+                issue.log(&conv.agent_id);
+                issue.into_app_error()
+            })?;
             let user_msg_id = Uuid::new_v4().to_string();
             crate::harness::channel::materialize_user_message(
                 pool.inner(),

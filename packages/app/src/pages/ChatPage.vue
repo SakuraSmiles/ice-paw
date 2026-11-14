@@ -37,18 +37,29 @@ const { onKeydown: onTabKeydown } = useTablist(
 // 的组件 effect 仍活——切到设置页（页面 deactivated）或轨迹 tab（聊天 pane
 // visibility:hidden）后，live 气泡照常每 tick 全量重解析 markdown（隐形主线程
 // 源）。冻结 = 页面不可见 ∨ 窗口隐藏 ∨ 轨迹 tab；解冻统一补渲一次。
-const pageHidden = ref(false);
+// 页面生命周期与窗口可见性分别记录；窗口恢复不能替隐藏页解除冻结。
+const pageActive = ref(true);
+const documentHidden = ref(document.hidden);
 function syncFrozen() {
-  liveRenderFrozen.value = pageHidden.value || activeTab.value === "trajectory";
+  liveRenderFrozen.value = !pageActive.value || documentHidden.value || activeTab.value === "trajectory";
 }
-onActivated(() => { pageHidden.value = false; syncFrozen(); });
-onDeactivated(() => { pageHidden.value = true; syncFrozen(); });
+// 先于子组件首次渲染同步，初次挂载在隐藏窗口中也不解析流式正文。
+syncFrozen();
+onActivated(() => {
+  pageActive.value = true;
+  documentHidden.value = document.hidden;
+  syncFrozen();
+});
+onDeactivated(() => { pageActive.value = false; syncFrozen(); });
 watch(activeTab, syncFrozen);
 function onVisChange() {
-  pageHidden.value = document.hidden;
+  documentHidden.value = document.hidden;
   syncFrozen();
 }
-onMounted(() => document.addEventListener("visibilitychange", onVisChange));
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisChange);
+  onVisChange();
+});
 onUnmounted(() => {
   document.removeEventListener("visibilitychange", onVisChange);
   liveRenderFrozen.value = false;

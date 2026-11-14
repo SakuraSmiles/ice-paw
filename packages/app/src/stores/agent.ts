@@ -10,13 +10,15 @@ export const useAgentStore = defineStore("agent", () => {
   const loaded = ref(false);
 
   async function load(force = false) {
-    if (loaded.value && !force) return;
+    if (loaded.value && !force) return true;
     loading.value = true;
     try {
       list.value = await bridge.agents.list();
       loaded.value = true;
+      return true;
     } catch (e) {
       console.error("加载 Agent 列表失败:", e);
+      return false;
     } finally {
       loading.value = false;
     }

@@ -157,6 +157,32 @@ pub(crate) async fn run_agent_turn(
     run_agent_turn_with_tool_grants(env, input, HashSet::new()).await
 }
 
+/// Autonomous Router children use the same hard ceiling as temporary workers.
+/// The launch audit also preserves this fact if the Router entity is later
+/// removed; ordinary private-chat delegation keeps its existing soft policy.
+async fn resolve_hard_budget(
+    pool: &SqlitePool,
+    agent_kind: &str,
+    conversation_kind: &str,
+    initiator_agent_id: Option<&str>,
+    conversation_id: &str,
+) -> AppResult<bool> {
+    if agent_kind == "ephemeral" || conversation_kind == "worker" {
+        return Ok(true);
+    }
+    if conversation_kind != "delegation" {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND agent_kind = 'router') \
+         OR EXISTS(SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'router_attachment_access')",
+    )
+    .bind(initiator_agent_id.unwrap_or_default())
+    .bind(conversation_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// 带调用方本轮预授权的同一执行路径。预授权仅随本轮句柄传入循环，
 /// 不 seed AuthSessionRegistry；失败、取消、结束都不会留下自动授权。
 pub(crate) async fn run_agent_turn_with_tool_grants(
@@ -164,6 +190,14 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
     input: AgentTurnInput,
     turn_tool_grants: HashSet<String>,
 ) -> AppResult<tokio::sync::oneshot::Receiver<TurnSummary>> {
+    // Router model calls have a separate, tool-free decision path. Its system
+    // entity and audit stream must never become a normal chat/Inbox/tool turn,
+    // even when reached through a trajectory link or another internal caller.
+    if input.conv.kind == "router" || input.agent.agent_kind == "router" {
+        return Err(crate::error::AppError::Validation(
+            "Router 决策记录为只读：系统会话用于保存调度审计，不能发送消息或执行工具。请回到项目频道提交任务。".into(),
+        ));
+    }
     let AgentTurnInput {
         conv,
         agent,
@@ -193,6 +227,9 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
 
     let conv_id = conv.id.clone();
     let pool = &env.pool;
+    let hard_budget = resolve_hard_budget(
+        pool, &agent.agent_kind, &conv.kind, conv.initiator_agent_id.as_deref(), &conv_id,
+    ).await?;
 
     // --- 历史解析（session-events Phase 2B：事件派生是唯一读路径） ---
     // legacy 拼装已退役（S1）：resolve 仅作健康监控——非 Derive 说明该会话存在
@@ -540,7 +577,6 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
     //     例外：ephemeral worker 无人监督回合预算硬熔断，批 P1-4/Q1 拍板） ---
     let tool_max_rounds = agent.tool_max_rounds();
     let agent_max_tokens = agent.max_total_tokens();
-    let hard_budget = agent.agent_kind == "ephemeral";
     let budget_max_tokens = agent_max_tokens.unwrap_or_else(|| {
         // context_window = 0 视为未设置（脏值 → 0×3=0 预算 = 每轮触顶的隐性
         // 炸弹；filter 掉走默认表兜底）
@@ -668,10 +704,8 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
         // MA-1：delegate 工具仅 1v1 用户会话（kind='chat'）。全局注册表不含此
         // 工具（register_builtin 不注入），组装期按 kind 决定：delegation 子会话
         // 拿不到它 → 委派深度=1 的结构性护栏（接收方不能二次委派，「A委派B、
-        // B委派回A」的乒乓球在结构上不可能）；频道回合同样不注册（2026-09-11
-        // 三轮生产实案翻转原「频道同权」拍板：两轮全走委派/委派探测——子会话
-        // 读不到频道历史，回传「看不到代码」的隔离答案固化统筹者错误信念、
-        // @ 接力被绕空；频道内成员协作唯一通道=@，共享流承载知识传播）。
+        // B委派回A」的乒乓球在结构上不可能）。频道成员仅响应用户 @ 点名，
+        // 不注册二次委派；Router 由独立引擎完成任务分派，成员回复不触发接力。
         // MA-3：relay 两工具仅 1v1 会话（kind='chat'）——delegation 子会话拿不到
         // 跨会话投递（防侧信道绕过委派深度护栏；委派要回话走 tool_result）；频道
         // 也不给（design §9 v1 边界：频道内不做跨会话投递，成员协作走共享流本身）。
@@ -1179,6 +1213,10 @@ pub(crate) fn spawn_stream_loop(input: StreamLoopInput) {
             &ctx.conv_id,
             &observable,
         );
+        // A Router may resume the child immediately after receiving done. Finish
+        // the old turn's final cleanup before exposing that completion signal,
+        // so it cannot unregister the newly admitted continuation.
+        drop(_cleanup_guard);
         // MA-1 完成信号：从事件日志读取终态后送达委派方（见模块注释）。
         if let Some(tx) = done_tx {
             let summary = read_turn_outcome(&ctx.pool, &ctx.conv_id, &ctx.user_msg_id).await;
@@ -1274,6 +1312,84 @@ fn filter_tools_by_scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn router_system_entity_or_audit_stream_cannot_enter_either_turn_entry() {
+        use crate::harness::provider::mock::MockProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEmitter(AtomicUsize);
+        impl crate::harness::r#loop::emitter::LoopEmitter for CountingEmitter {
+            fn emit(&self, _: &str, _: serde_json::Value) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let pool = outcome_pool().await;
+        let agent = repo::agent::get_by_id(&pool, "a1").await.unwrap();
+        let conv = repo::conversation::get_by_id(&pool, "conv-a").await.unwrap();
+        let provider = Arc::new(MockProvider::normal("mock"));
+        let emitter = Arc::new(CountingEmitter(AtomicUsize::new(0)));
+        let routes = ReadRouteRegistry::new();
+        let env = TurnEnv {
+            emitter: emitter.clone(),
+            tool_app: None,
+            pool: pool.clone(),
+            route_registry: &routes,
+            chat_state: Default::default(),
+            global_registry: Arc::new(McpRegistry::new()),
+            mcp_manager: Arc::new(McpServerManager::new()),
+            auth_registry: ToolAuthRegistry::new(),
+            auth_sessions: Default::default(),
+        };
+        for (agent_kind, conversation_kind) in [("router", "chat"), ("standard", "router")] {
+            for grants_entry in [false, true] {
+                let mut agent = agent.clone();
+                agent.agent_kind = agent_kind.into();
+                let mut conv = conv.clone();
+                conv.kind = conversation_kind.into();
+                let input = AgentTurnInput {
+                    conv, agent, hooks: Default::default(), word_style_profile: None,
+                    provider: provider.clone(), api_key: "test-key-never-used".into(),
+                    user_msg_id: Uuid::new_v4().to_string(), content_text: "不能执行此输入".into(),
+                    relevance_query: None, llm_blocks: vec![ContentBlock::text("不能执行此输入")],
+                    persist_blocks: vec![ContentBlock::text("不能执行此输入")],
+                    attach_db_inputs: vec![], attach_file_inputs: vec![], emit_user_blocks: true,
+                    incoming_source: None, sender_name: None, pre_materialized: false,
+                    tools_enabled: true, model_override: None, cancel_token: CancellationToken::new(),
+                    fallback: crate::harness::r#loop::fallback::FallbackPlan::empty(),
+                };
+                let result = if grants_entry {
+                    run_agent_turn_with_tool_grants(&env, input, HashSet::from(["run_command".into()])).await
+                } else {
+                    run_agent_turn(&env, input).await
+                };
+                assert!(matches!(result, Err(crate::error::AppError::Validation(ref message)) if message.contains("Router 决策记录为只读")));
+            }
+        }
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(emitter.0.load(Ordering::SeqCst), 0);
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages").fetch_one(&pool).await.unwrap();
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events").fetch_one(&pool).await.unwrap();
+        assert_eq!((messages, events), (0, 0), "rejection precedes user/assistant/event materialization");
+    }
+
+    #[tokio::test]
+    async fn router_member_tasks_use_hard_budget_without_changing_private_chat_policy() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE agents (id TEXT, agent_kind TEXT); CREATE TABLE session_events (session_id TEXT, kind TEXT); INSERT INTO agents VALUES ('router', 'router'), ('person', 'standard');")
+            .execute(&pool).await.unwrap();
+        assert!(resolve_hard_budget(&pool, "standard", "delegation", Some("router"), "child").await.unwrap());
+        assert!(!resolve_hard_budget(&pool, "standard", "delegation", Some("person"), "ordinary").await.unwrap());
+        assert!(!resolve_hard_budget(&pool, "standard", "chat", Some("router"), "chat").await.unwrap());
+        assert!(resolve_hard_budget(&pool, "standard", "worker", Some("person"), "promoted-worker").await.unwrap());
+        sqlx::query("INSERT INTO session_events VALUES ('child', 'router_attachment_access')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM agents WHERE id = 'router'").execute(&pool).await.unwrap();
+        assert!(resolve_hard_budget(&pool, "standard", "delegation", Some("router"), "child").await.unwrap());
+        sqlx::query("DROP TABLE session_events").execute(&pool).await.unwrap();
+        assert!(resolve_hard_budget(&pool, "standard", "delegation", Some("router"), "child").await.is_err());
+    }
 
     async fn outcome_pool() -> SqlitePool {
         let options = sqlx::sqlite::SqliteConnectOptions::new()

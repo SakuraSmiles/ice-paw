@@ -51,8 +51,8 @@ impl PipelineStage for ProjectBriefStage {
                         format!(
                             "- {}（{}）",
                             m.name,
-                            if m.role == "coordinator" {
-                                "统筹"
+                            if m.role == "lead" {
+                                "负责人"
                             } else {
                                 "成员"
                             }
@@ -60,7 +60,7 @@ impl PipelineStage for ProjectBriefStage {
                     })
                     .collect();
                 brief.push_str(&format!(
-                    "\n\n## 项目成员\n{}\n（跨会话通讯可投递同项目会话；委派可指定项目成员）",
+                    "\n\n## 项目成员\n{}\n（项目频道的多成员协作由 Router 统一调度；用户也可 @ 点名成员。请按当前会话实际提供的工具与权限执行任务。）",
                     names.join("\n")
                 ));
             }

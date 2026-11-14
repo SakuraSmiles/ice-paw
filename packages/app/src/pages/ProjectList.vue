@@ -15,6 +15,7 @@ import ProjectMembersChips from "../components/project/ProjectMembersChips.vue";
 import ProjectContextEditor from "../components/project/ProjectContextEditor.vue";
 import type { NewProject, Project } from "../types";
 import ErrorBanner from "../components/common/ErrorBanner.vue";
+import ModalOverlay from "../components/common/ModalOverlay.vue";
 import { msgOf, stripInvokePrefix } from "../utils/errors";
 
 const project = useProjectStore();
@@ -483,7 +484,7 @@ onMounted(() => {
 
     <!-- 归档确认弹窗（替代 window.confirm，统一视觉风格） -->
     <Transition name="overlay">
-      <div v-if="confirmArchiveTarget" class="perm-overlay" @click.self="cancelArchive">
+      <ModalOverlay v-if="confirmArchiveTarget" class="perm-overlay" :label="`归档「${confirmArchiveTarget.name}」`" @close="cancelArchive">
         <div class="perm-panel" @click.stop>
           <h3 class="perm-title">归档「{{ confirmArchiveTarget.name }}」？</h3>
           <p class="perm-desc">项目及其会话会从列表收起，可随时在「已归档」恢复。</p>
@@ -492,12 +493,12 @@ onMounted(() => {
             <button class="btn btn-sm" style="background: var(--ip-primary-500); color: white;" @click="confirmArchive">确认归档</button>
           </div>
         </div>
-      </div>
+      </ModalOverlay>
     </Transition>
 
     <!-- 永久删除确认弹窗 -->
     <Transition name="overlay">
-      <div v-if="permTarget" class="perm-overlay" @click.self="permTarget = null">
+      <ModalOverlay v-if="permTarget" class="perm-overlay" :label="`永久删除「${permTarget.name}」`" :dismissible="!permDeleting" @close="permTarget = null">
         <div class="perm-panel" @click.stop>
           <h3 class="perm-title">永久删除「{{ permTarget.name }}」？</h3>
           <p class="perm-desc">此操作不可恢复。该项目内有 {{ convCountOf(permTarget) }} 个会话：</p>
@@ -506,11 +507,11 @@ onMounted(() => {
             <label class="perm-option"><input v-model="permMode" type="radio" value="delete" /> 连同这些会话一起删除</label>
           </div>
           <div class="perm-actions">
-            <button class="btn-link" @click="permTarget = null">取消</button>
+            <button class="btn-link" :disabled="permDeleting" @click="permTarget = null">取消</button>
             <button class="btn btn-danger btn-sm" :disabled="permDeleting" @click="confirmPermDelete">{{ permDeleting ? "删除中" : "确认永久删除" }}</button>
           </div>
         </div>
-      </div>
+      </ModalOverlay>
     </Transition>
   </div>
 </template>

@@ -16,19 +16,20 @@ import { useRouter } from "vue-router";
 import { useEscapeStack } from "../../composables/useEscapeStack";
 import { useClickOutside } from "../../composables/useClickOutside";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Inbox, ScreenShare, Shield } from "@lucide/vue";
+import { Inbox, ScreenShare } from "@lucide/vue";
 import { useChatStore }from "../../stores/chat";
 import { useAgentStore } from "../../stores/agent";
+import { useProjectStore } from "../../stores/project";
 import { useScreenChannelStore } from "../../stores/screenChannel";
 import { useInbox } from "../../composables/useInbox";
 import { bridge } from "../../api/bridge";
 import { scheduleLabel } from "../../utils/taskSchedule";
 import { msgOf } from "../../utils/errors";
+import { PROJECT_COLLABORATION_LABEL, projectCollaborationTitle } from "../../utils/projectCollaboration";
 import type { ScheduledTask, WorkerProfile } from "../../types";
 import EntityAvatar from "../common/EntityAvatar.vue";
 import StatusGlyph from "./StatusGlyph.vue";
 import InboxPopover from "./InboxPopover.vue";
-import ChannelPopover from "./ChannelPopover.vue";
 
 // hasTabbar：标题下方有标签条（会话态）→ 去掉底边线，与标签条视觉连成一体
 //（ChatPage 传入；欢迎态无标签条，保留分割线区分标题与欢迎内容）
@@ -36,7 +37,22 @@ defineProps<{ hasTabbar?: boolean }>();
 
 const chat = useChatStore();
 const agent = useAgentStore();
+const project = useProjectStore();
 const screenChannel = useScreenChannelStore();
+const isRouterAudit = computed(() => chat.activeConversation?.kind === "router");
+const canEditTitle = computed(() => !!chat.activeConversation && !isRouterAudit.value && chat.activeConversation.kind !== "channel");
+const windowTitle = computed(() => {
+  const conv = chat.activeConversation;
+  if (!conv) return "";
+  return conv.kind === "channel"
+    ? projectCollaborationTitle(conv, conv.project_id ? project.getById(conv.project_id)?.name : null)
+    : conv.title;
+});
+const headerTitle = computed(() => {
+  const conv = chat.activeConversation;
+  if (conv?.kind === "channel") return conv.archived_at ? windowTitle.value : PROJECT_COLLABORATION_LABEL;
+  return conv?.title || "新对话";
+});
 const { pendingOf } = useInbox();
 
 // ===== MA-3 收件箱入口（hold 扣件的批准出口 + 收件政策切换）=====
@@ -80,7 +96,7 @@ onUnmounted(() => {
 // UI-E2 窗口标题随会话联动：桌面惯例（dock/窗口列表可辨当前会话），空回退产品名。
 // try-catch 防御：测试环境（happy-dom）无 Tauri runtime，getCurrentWindow 抛错须静默。
 watch(
-  () => chat.activeConversation?.title,
+  windowTitle,
   (title) => {
     const t = title?.trim();
     try {
@@ -124,9 +140,10 @@ const delegation = computed(() => {
   const conv = chat.activeConversation;
   if (!conv || (conv.kind !== "delegation" && conv.kind !== "worker")) return null;
   const parentId = conv.parent_conversation_id ?? null;
-  const parentTitle = parentId
-    ? (chat.conversations.find((c) => c.id === parentId)?.title ?? "父会话")
-    : null;
+  const parent = parentId ? chat.conversations.find((c) => c.id === parentId) : null;
+  const parentTitle = parent?.kind === "channel"
+    ? projectCollaborationTitle(parent, parent.project_id ? project.getById(parent.project_id)?.name : null)
+    : parentId ? (parent?.title ?? "父会话") : null;
   return {
     kind: conv.kind as "delegation" | "worker",
     parentId,
@@ -211,28 +228,12 @@ const activeTask = computed(() =>
   taskByConv.value.get(chat.activeConversation?.id ?? "") ?? null,
 );
 
-// ===== 频道 v1：项目频道头部（徽章 + 统筹者胶囊 popover） =====
+// ===== 项目频道头部：成员信息 =====
 const channel = computed(() => {
   const conv = chat.activeConversation;
   return conv && conv.kind === "channel" ? conv : null;
 });
 const channelArchived = computed(() => channel.value?.archived_at != null);
-
-/** 统筹者胶囊（活频道才有治理位；归档只读不渲染） */
-const channelCoordOpen = ref(false);
-const channelCoordZoneRef = ref<HTMLElement | null>(null);
-const channelCoordinatorName = computed(() => {
-  const cv = chat.channelView;
-  if (!cv?.coordinator_agent_id) return null;
-  return (
-    cv.members.find((m) => m.agent_id === cv.coordinator_agent_id)?.name
-    ?? agent.getById(cv.coordinator_agent_id)?.name
-    ?? null
-  );
-});
-
-// 外点关闭（展开期间监听；卸载由 composable 自清）
-
 /** 频道子标题头像叠层（成员前 4 枚 + 溢出 +N；ChannelMemberInfo 无头像字段，
  *  经 agent store 按成员 id 解析上传图，三级降级链由 EntityAvatar 承担） */
 const channelStackedAvatars = computed(() => {
@@ -244,13 +245,10 @@ const channelStackedAvatars = computed(() => {
     image: agent.getById(m.agent_id)?.avatar ?? null,
   }));
 });
-useClickOutside(channelCoordZoneRef, () => { channelCoordOpen.value = false; }, () => channelCoordOpen.value);
-// Esc 走全局栈（active 谓词让路——浮层关着时不消费 Esc，同收件箱先例）
-useEscapeStack(() => { channelCoordOpen.value = false; }, () => channelCoordOpen.value);
 
 function startEdit() {
   const conv = chat.activeConversation;
-  if (!conv) return;
+  if (!conv || !canEditTitle.value) return;
   editValue.value = conv.title || "";
   titleError.value = "";
   editing.value = true;
@@ -259,7 +257,7 @@ function startEdit() {
 
 async function saveEdit() {
   const conv = chat.activeConversation;
-  if (!conv || savingTitle.value) return;
+  if (!conv || !canEditTitle.value || savingTitle.value) return;
   const newTitle = editValue.value.trim();
   // U13：空/纯空白标题非法——保持编辑态给可见提示（不再静默回滚）
   if (!newTitle) {
@@ -391,7 +389,7 @@ async function toggleScreenShare() {
       <div class="header-info">
         <!-- 行内改名（编辑契约：草稿 + 显式保存/取消，blur 不再即存——U0-6）。
              失败文案贴身（后端三段式），空标题由保存禁用 + 提示双闸兜住 -->
-        <div v-if="editing" class="header-edit-row">
+        <div v-if="editing && canEditTitle" class="header-edit-row">
           <input
             ref="editInput"
             v-model="editValue"
@@ -404,7 +402,7 @@ async function toggleScreenShare() {
           <button type="button" class="title-edit-btn" :disabled="savingTitle" @click.stop="cancelEdit">取消</button>
           <span v-if="titleError" class="title-edit-error" :title="titleError">{{ titleError }}</span>
         </div>
-        <h1 v-else class="header-title" @dblclick="startEdit">
+        <h1 v-else class="header-title" :class="{ 'is-editable': canEditTitle }" :title="channel ? windowTitle : undefined" @dblclick="startEdit">
           <!-- MA-1：委派子会话的回路——面包屑式上文（父会话 › 本任务）。
                父会话即返回入口（点击回父会话），比独立返回按钮更贴合
                「这是从哪来的」的导航语义，也不与标题抢视觉 -->
@@ -419,7 +417,7 @@ async function toggleScreenShare() {
             <span class="crumb-label">{{ delegation.parentTitle }}</span>
           </button>
           <span v-if="delegation?.parentId" class="crumb-sep">/</span>
-          <span class="header-title-text">{{ chat.activeConversation?.title || "新对话" }}</span>
+          <span class="header-title-text">{{ headerTitle }}</span>
           <!-- 保存成功「已保存」淡出（编辑契约成功反馈；titleSaved timer 短驻） -->
           <Transition name="title-saved">
             <span v-if="titleSaved" class="title-saved-flag">已保存</span>
@@ -451,15 +449,13 @@ async function toggleScreenShare() {
             />
             委派任务
           </span>
-          <!-- 频道 v1：频道徽章紧跟标题（tag 形态，无 # 图标——2026-09-11 拍板）。
-               归档态换 warning 语义色（原项目已删除，记录只读） -->
+          <!-- 固定功能名已说明用途，只为归档记录保留状态徽章。 -->
           <span
-            v-else-if="channel"
-            class="header-kind-badge header-channel-badge"
-            :class="{ archived: channelArchived }"
-            :title="channelArchived ? '项目频道 · 已归档（原项目已删除），记录只读保留' : '项目频道：成员共享一条消息流，@ 点名路由'"
+            v-else-if="channelArchived"
+            class="header-kind-badge header-channel-badge archived"
+            title="项目协作已归档，记录只读保留"
           >
-            {{ channelArchived ? "已归档" : "频道" }}
+            已归档
           </span>
           <!-- 定时任务（0.9.3）：任务专属会话徽章（频道/委派同款 tag 位） -->
           <span
@@ -471,50 +467,34 @@ async function toggleScreenShare() {
           </span>
         </h1>
         <div class="header-meta">
-          <!-- 频道子标题（2026-09-11 设计，不再沿用 1v1 的「agent 名 · model」）：
-               统筹者名（Shield，待选举灰字）+ 成员头像叠层（前 4 枚 + 溢出 +N）+「共 N 名成员」；
-               整体即统筹位入口（⑰：原右侧图标方钮摘除，点击开频道成员浮层，hover/open 有底色反馈）；
-               不显示统筹者模型——广播路由下每个成员都可能发言，显示某个人的模型是误导。
+          <!-- 频道子标题只展示成员头像和人数，成员管理在项目设置。
                归档态换 warning「已归档 · 记录只读」，成员信息靠消息行 sender 快照（成员表已随项目消亡）。 -->
           <template v-if="channel">
-            <div v-if="!channelArchived" ref="channelCoordZoneRef" class="channel-subtitle-zone">
-              <button
-                class="channel-subtitle-btn"
-                :class="{ open: channelCoordOpen }"
-                :title="channelCoordinatorName ? `频道成员与统筹位（统筹者：${channelCoordinatorName}）` : '频道成员与统筹位（统筹者待选举）'"
-                :aria-expanded="channelCoordOpen"
-                aria-haspopup="dialog"
-                @click.stop="channelCoordOpen = !channelCoordOpen"
+            <div v-if="!channelArchived" class="channel-subtitle">
+              <span
+                v-if="chat.channelView"
+                class="channel-avatar-stack"
+                :title="chat.channelView.members.map((m) => m.name).join('、')"
               >
-                <Shield :size="12" class="channel-coord-shield" aria-hidden="true" />
-                <span class="header-model" :class="{ 'coord-pending': !channelCoordinatorName }">{{ channelCoordinatorName ?? "待选举" }}</span>
-                <span
-                  v-if="chat.channelView"
-                  class="channel-avatar-stack"
-                  :title="chat.channelView.members.map((m) => m.name).join('、')"
-                >
-                  <EntityAvatar
-                    v-for="a in channelStackedAvatars"
-                    :key="a.id"
-                    class="stack-avatar"
-                    :name="a.name"
-                    :image="a.image"
-                    size="sm"
-                  />
-                  <span v-if="chat.channelView.members.length > 4" class="stack-more">+{{ chat.channelView.members.length - 4 }}</span>
-                </span>
-                <span v-if="chat.channelView" class="header-model">共 {{ chat.channelView.members.length }} 名成员</span>
-              </button>
-              <Transition name="overlay">
-                <ChannelPopover v-if="channelCoordOpen" :conv-id="channel.id" @close="channelCoordOpen = false" />
-              </Transition>
+                <EntityAvatar
+                  v-for="a in channelStackedAvatars"
+                  :key="a.id"
+                  class="stack-avatar"
+                  :name="a.name"
+                  :image="a.image"
+                  size="sm"
+                />
+                <span v-if="chat.channelView.members.length > 4" class="stack-more">+{{ chat.channelView.members.length - 4 }}</span>
+              </span>
+              <span v-if="chat.channelView" class="header-model">共 {{ chat.channelView.members.length }} 名成员</span>
             </div>
             <span v-else class="header-model channel-archived-text">已归档 · 记录只读</span>
           </template>
           <!-- 临时工作者身份条（批 P1-5「不孤岛」触点）：出生档案一行可读——
                做什么/谁建的/什么权限/多少预算/什么状态/可否留用。拉取失败降级
                为默认副标题（worker 名仍可经 agent store 全量解析）。 -->
-          <div v-if="delegation?.kind === 'worker' && workerProfile" class="worker-strip">
+          <span v-if="isRouterAudit" class="header-model">Router 系统审计 · 只读</span>
+          <div v-else-if="delegation?.kind === 'worker' && workerProfile" class="worker-strip">
             <span class="worker-purpose" :title="workerProfile.spawned?.purpose">
               {{ workerProfile.spawned?.purpose ?? workerProfile.worker_name }}
             </span>
@@ -538,7 +518,7 @@ async function toggleScreenShare() {
           <!-- 副标题头像：仅子会话（kind='delegation'）显示 28px 小头像。
                主会话（kind='chat'）保持纯文本「agent 名 · model」，
                外层 .header-left 的 44px 头像承担身份展示（仅在用户上传过 avatar 时）。 -->
-          <template v-else>
+          <template v-else-if="!channel">
             <EntityAvatar
               v-if="activeAgent && chat.activeConversation?.kind === 'delegation'"
               class="header-agent-avatar"
@@ -565,9 +545,7 @@ async function toggleScreenShare() {
     </div>
     <!-- 外置操作（UX #9）：屏幕共享开关 + 星标（左）+ 删除（右，占原「更多」位置）。
          删除确认 = 右锚定、向左横向扩展的确认条（覆盖星标，布局零位移） -->
-    <div v-if="chat.activeConversation" class="header-right">
-      <!-- 频道 v1：统筹位入口已并入左侧子标题（⑰ 2026-09-11：子标题整体可点开
-           ChannelPopover，右侧不再单设方钮——归档频道只读不渲染入口）。 -->
+    <div v-if="chat.activeConversation && !isRouterAudit" class="header-right">
       <!-- MA-3 收件箱入口：来件 badge（hold 扣件批准出口 + 收件政策切换）。
            仅挂项目的普通会话——散落会话结构性收不到投递（项目边界=同项目互投），
            入口隐藏防死 UI；委派子会话/频道同因不是通讯单位（工具注册同款 kind
@@ -685,7 +663,7 @@ async function toggleScreenShare() {
    居中误差可忽略）。glyph 间距由 gap 接管（原 margin-right/vertical-align 作废）。 */
 .header-kind-badge { display:inline-flex; align-items:center; gap:3px; margin-left:var(--ip-spacing-2); font-size:var(--ip-text-caption-size); font-weight:var(--ip-font-weight-medium); color:var(--ip-primary-600); background:var(--ip-primary-soft-bg, rgba(var(--ip-primary-500-rgb), 0.08)); border:1px solid var(--ip-primary-soft-border, rgba(var(--ip-primary-500-rgb), 0.25)); border-radius:var(--ip-radius-full, 999px); padding:1px var(--ip-spacing-2); vertical-align:middle; }
 .header-title-text { padding-bottom:1px; border-bottom:1px solid transparent; transition:border-color var(--ip-duration-fast) var(--ip-ease-out); }
-.header-title:hover .header-title-text { border-bottom-color:var(--ip-color-text-tertiary); }
+.header-title.is-editable:hover .header-title-text { border-bottom-color:var(--ip-color-text-tertiary); }
 /* ===== 行内改名（U0-6 显式保存契约）===== */
 .header-edit-row { display:flex; align-items:center; gap:var(--ip-spacing-2); width:100%; min-width:0; }
 .header-edit-input { flex:1; min-width:160px; font-size:var(--ip-text-body-size); font-weight:var(--ip-font-weight-semibold); color:var(--ip-color-text-primary); background:var(--ip-color-bg-input); border:1px solid var(--ip-color-border-focus); border-radius:var(--ip-radius-md); padding:2px var(--ip-spacing-2); outline:none; font-family:inherit; box-shadow:0 0 0 3px rgba(var(--ip-primary-500-rgb), 0.12); }
@@ -739,20 +717,11 @@ async function toggleScreenShare() {
 /* ===== MA-3 收件箱入口（badge 悬浮右上角；popover 右对齐下挂）===== */
 .inbox-zone { position: relative; display: flex; align-items: center; }
 
-/* ===== 频道 v1：子标题即统筹位入口（⑰：原右侧图标方钮摘除，popover 左对齐下挂） ===== */
-.channel-subtitle-zone { position: relative; display: inline-flex; align-items: center; min-width: 0; }
-.channel-subtitle-btn {
+/* ===== 频道：成员信息静态展示 ===== */
+.channel-subtitle {
   display: inline-flex; align-items: center; gap: var(--ip-spacing-1_5); min-width: 0;
-  padding: 3px var(--ip-spacing-2); border: none; border-radius: var(--ip-radius-md);
-  background: transparent; cursor: pointer; font-family: inherit;
   white-space: nowrap;
-  transition: background-color var(--ip-duration-fast) var(--ip-ease-out);
 }
-.channel-subtitle-btn:hover,
-.channel-subtitle-btn.open { background-color: var(--ip-color-bg-tertiary); }
-/* 头像描边随底色走——hover/open 换底后原 header 底描边会浮出色环 */
-.channel-subtitle-btn:hover .stack-avatar,
-.channel-subtitle-btn.open .stack-avatar { box-shadow: 0 0 0 2px var(--ip-color-bg-tertiary); }
 /* 频道徽章归档变体：warning 语义色（记录只读状态可见） */
 .header-task-sched { color: var(--ip-color-text-tertiary); }
 .header-channel-badge.archived { color: var(--ip-warning-text); background: var(--ip-warning-bg); border-color: var(--ip-warning-border); }
@@ -761,8 +730,6 @@ async function toggleScreenShare() {
 .stack-avatar { margin-left: -6px; border-radius: var(--ip-radius-full, 999px); box-shadow: 0 0 0 2px var(--ip-color-bg-chat-header); }
 .stack-avatar:first-child { margin-left: 0; }
 .stack-more { margin-left: 3px; font-size: var(--ip-text-micro-size); color: var(--ip-color-text-tertiary); line-height: 1.4; }
-.channel-coord-shield { color: var(--ip-primary-600); flex-shrink: 0; }
-.coord-pending { color: var(--ip-color-text-disabled); }
 .channel-archived-text { color: var(--ip-warning-text); }
 .inbox-btn { position: relative; }
 .inbox-btn.active { background-color: var(--ip-color-bg-tertiary); color: var(--ip-color-text-primary); }

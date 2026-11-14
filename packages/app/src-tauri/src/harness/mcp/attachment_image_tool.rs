@@ -115,16 +115,13 @@ impl McpClient for ViewAttachmentImageTool {
             )));
         }
 
-        // 越权守卫：消息必须属于当前会话。message_attachment_files 不带会话维度，
-        // 不校验则可读任意会话的附件字节。
-        let msg_conv = repo::message::conversation_id(&ctx.pool, &parsed.message_id)
-            .await?
-            .ok_or_else(|| AppError::Validation("消息不存在或无可视化附件".into()))?;
-        if msg_conv != ctx.conv_id {
-            return Err(AppError::Validation(
-                "无权读取其它会话的附件（message_id 不属于当前会话）".into(),
-            ));
-        }
+        // Same-conversation access or an engine-audited transfer from the parent channel.
+        super::delegate_async::child_input::ensure_attachment_access(
+            &ctx.pool,
+            &ctx.conv_id,
+            &parsed.message_id,
+        )
+        .await?;
 
         // 取该消息首个视觉候选文件的原始字节（B.1：空提取时存进 message_attachment_files）。
         // v1 默认单文件场景；多文件时取 idx 最小者（get_first_by_message）。

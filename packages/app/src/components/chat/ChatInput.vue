@@ -36,6 +36,7 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null);
 // （全体成员可见点名对象）；mentions 由 send 时从文本解析成 agent_id 列表
 // （与后端成员侧 parse_agent_mentions 同构：最长前缀 + 重名歧义跳过）。
 const isChannelConv = computed(() => chat.activeConversation?.kind === "channel");
+const isRouterAudit = computed(() => chat.activeConversation?.kind === "router");
 const channelArchived = computed(
   () => isChannelConv.value && chat.activeConversation?.archived_at != null,
 );
@@ -51,6 +52,7 @@ const input = computed({
 const sendingPhase = computed(() => {
   const s = chat.streamOf(chat.activeConvId ?? "");
   if (s && s.sending) {
+    if (s.routerActive && s.phase.phase !== "awaiting_approval" && s.phase.phase !== "awaiting_choice") return "协作任务进行中";
     return phaseLabel(s.phase);
   }
   return phaseOf({
@@ -91,6 +93,7 @@ const steerPending = computed(
     chat.queuedSteerIds.size > 0 &&
     chat.messages.some((m) => chat.queuedSteerIds.has(m.id)),
 );
+const steerConfigBlocked = computed(() => steerPending.value && chat.isConfigBlocked);
 
 watch(() => chat.sending, (sending) => {
   if (!sending) nextTick(() => textareaRef.value?.focus());
@@ -334,7 +337,7 @@ const refOptions = computed<RefOption[]>(() => {
       out.push({
         kind: "mention", targetId: m.agent_id,
         display: m.name, label: m.name,
-        owner: m.role === "coordinator" ? "统筹者" : m.role === "lead" ? "负责人" : undefined,
+        owner: m.role === "lead" ? "负责人" : undefined,
         kindText: "成员",
         avatar: agentStore.getById(m.agent_id)?.avatar ?? null,
       });
@@ -529,13 +532,14 @@ function collectMentions(text: string): string[] {
  *  可发送——「生成中」不再是发送的拦截条件，路由交由 store 的 sendMessage
  *  内部分支（Steer/频道/正常三路）。 */
 const canSend = computed(() =>
-  !!input.value.trim() ||
+  !isRouterAudit.value && (!!input.value.trim() ||
   chat.pendingImages.length > 0 ||
   chat.pendingFiles.length > 0 ||
-  chat.pendingRefs.length > 0,
+  chat.pendingRefs.length > 0),
 );
 
 function send() {
+  const originalText = input.value;
   const text = input.value.trim();
   if (!canSend.value || channelArchived.value) return;
 
@@ -543,11 +547,16 @@ function send() {
   if (text) blocks.push({ type: "text", text });
   const mentions = isChannelConv.value ? collectMentions(input.value) : undefined;
   chat.draftText = "";
-  chat.sendMessage(text, blocks, mentions);
+  chat.sendMessage(text, blocks, mentions, originalText);
   nextTick(() => {
     const el = textareaRef.value;
     if (el) el.style.height = "auto";
   });
+}
+
+function restoreBlockedInput() {
+  if (!chat.restoreConfigDraft()) return;
+  void nextTick(() => { autoResize(); textareaRef.value?.focus(); });
 }
 
 function handleKeydown(e: KeyboardEvent) {
@@ -592,7 +601,12 @@ function handleKeydown(e: KeyboardEvent) {
 
 <template>
   <div class="input-area">
-    <div class="input-container">
+    <p v-if="isRouterAudit" class="router-audit-readonly">Router 系统审计记录只读。可浏览历史与轨迹；任务请到项目协作提交。</p>
+    <div v-else class="input-container">
+      <div v-if="chat.configBlockedDraftCount" class="config-recovery" role="status">
+        <span>{{ chat.configBlockedDraftCount }} 条未发送内容已保留。{{ chat.canRestoreConfigDraft ? '可恢复文字与附件，修复配置后再发送。' : '先处理当前输入，再恢复未发送内容。' }}</span>
+        <button type="button" :disabled="!chat.canRestoreConfigDraft" @click="restoreBlockedInput">恢复输入</button>
+      </div>
       <!-- 图片预览 -->
       <div v-if="chat.pendingImages.length > 0" class="preview-strip">
         <div v-for="(img, idx) in chat.pendingImages" :key="idx" class="preview-item">
@@ -626,7 +640,7 @@ function handleKeydown(e: KeyboardEvent) {
         </div>
       </div>
 
-      <div class="input-wrapper" :class="{ 'is-sending': chat.sending || steerPending, 'drag-over': dragOver }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+      <div class="input-wrapper" :class="{ 'is-sending': chat.sending || (steerPending && !steerConfigBlocked), 'drag-over': dragOver }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
         <!-- @ 引用弹层（输入框上方；mousedown.prevent 保证点选不丢 textarea 焦点） -->
         <div v-if="atActive" class="at-popover">
           <button
@@ -677,7 +691,7 @@ function handleKeydown(e: KeyboardEvent) {
             ref="textareaRef"
             v-model="input"
             class="chat-textarea"
-            :placeholder="channelArchived ? '频道已归档——记录只读保留' : '输入消息…（可拖拽/粘贴附件）'"
+            :placeholder="channelArchived ? '项目协作已归档，记录只读保留' : isChannelConv ? '描述你要完成的任务…（可拖拽/粘贴附件）' : '输入消息…（可拖拽/粘贴附件）'"
             :disabled="channelArchived"
             rows="1"
             @keydown="handleKeydown"
@@ -693,7 +707,7 @@ function handleKeydown(e: KeyboardEvent) {
           <button class="btn-img" :disabled="chat.sending || channelArchived" title="添加附件（图片 / docx / xlsx / xls / pdf）" @click="attachInput?.click()">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
           </button>
-          <button class="btn-img btn-at" :disabled="chat.sending || channelArchived" :title="isChannelConv ? '点名成员（@ 成员接力）' : '引用（@ 会话 / Agent / 消息）'" @click="insertAtTrigger">
+          <button class="btn-img btn-at" :disabled="chat.sending || channelArchived" :title="isChannelConv ? '点名成员（@ 成员直通）' : '引用（@ 会话 / Agent / 消息）'" @click="insertAtTrigger">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" /></svg>
           </button>
           <!-- 中间位：预算 HUD（2026-08-22 拍板入栏）——有预算数据即占中，快捷键
@@ -703,8 +717,9 @@ function handleKeydown(e: KeyboardEvent) {
           </span>
           <!-- steerPending 优先于一切空闲文案：插话排队中（静默窗内）不显真空闲 -->
           <span v-else class="input-hint">
-            <template v-if="steerPending"><Loader2 :size="12" class="spin" />插话排队中，即将继续…</template>
-            <template v-else>{{ channelArchived ? "频道已归档" : isChannelConv ? (chat.sending ? sendingPhase : "@ 成员点名接力 · 无 @ 时由统筹者接令") : chat.sending ? sendingPhase : "Enter 发送 · Shift+Enter 换行" }}</template>
+            <template v-if="steerConfigBlocked">配置修复后可继续处理插话</template>
+            <template v-else-if="steerPending"><Loader2 :size="12" class="spin" />插话排队中，即将继续…</template>
+            <template v-else>{{ channelArchived ? "项目协作已归档" : isChannelConv ? (chat.sending ? sendingPhase : "提交任务 · 可 @ 指定成员") : chat.sending ? sendingPhase : "Enter 发送 · Shift+Enter 换行" }}</template>
           </span>
           <!-- 全自动选择器（用户定址 2026-09-29）：发送钮左侧常驻——两档循环，
                生成中双按钮态同样在场（影响后续回合授权） -->
@@ -738,6 +753,32 @@ function handleKeydown(e: KeyboardEvent) {
 </template>
 
 <style scoped>
+.router-audit-readonly {
+  margin: 0;
+  padding: var(--ip-spacing-2) var(--ip-spacing-3);
+  color: var(--ip-color-text-secondary);
+  font-size: var(--ip-text-body-sm-size);
+  text-align: center;
+}
+.config-recovery {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ip-spacing-2);
+  padding: var(--ip-spacing-2) 0;
+  font-size: var(--ip-text-caption-size);
+  color: var(--ip-warning-text);
+}
+.config-recovery button {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.config-recovery button:disabled { opacity: 0.55; cursor: default; }
 /* 无上边线（2026-09-01 用户拍板）：与消息区的分隔改由内容底缘渐隐承担
    （见 ChatMessages .messages-wrap::after），比横线柔和 */
 .input-area { flex-shrink:0; padding:var(--ip-spacing-4) var(--ip-spacing-6) var(--ip-spacing-6); }

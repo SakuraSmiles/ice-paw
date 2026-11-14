@@ -32,6 +32,7 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { logicalTurnKey, specialOfEvent } from "../../composables/useTrajectory";
 import { formatTime } from "../../utils/time";
+import { routerDecisionSummary, routerModelCallSummary } from "../../utils/routerDecision";
 import type { SessionEvent } from "../../types";
 
 const props = defineProps<{
@@ -110,7 +111,11 @@ function laneOf(kind: SessionEvent["kind"]): number {
     case "cross_session_message_settled":
     case "channel_election":
     case "channel_coordinator":
+    case "channel_router_migrated":
     case "channel_mention":
+    case "router_decision":
+    case "router_attachment_access":
+    case "router_request_submitted":
       return 0;
     case "assistant_message":
     case "summary_created":
@@ -142,9 +147,14 @@ const KIND_LABELS: Partial<Record<SessionEvent["kind"], string>> = {
   hook_injected: "钩子注入",
   cross_session_message: "跨会话来件",
   cross_session_message_settled: "来件终态",
-  channel_election: "频道选举",
-  channel_coordinator: "统筹位变更",
+  channel_election: "旧版历史 · 频道选举",
+  channel_coordinator: "旧版历史 · 统筹位变更",
+  channel_router_migrated: "频道升级为 Router",
   channel_mention: "频道点名",
+  router_decision: "Router 调度",
+  router_attachment_access: "来源附件读取授权",
+  router_request_submitted: "协作任务转交",
+  router_model_call: "Router 模型调用",
 };
 
 /** 墙钟刻度（HH:MM:SS）——统一走 utils/time（用户偏好时区，非 OS 本地） */
@@ -229,6 +239,13 @@ function buildSpans() {
     } else if (ev.kind === "assistant_message") {
       const p = ev.payload as { duration_ms?: number };
       if (typeof p.duration_ms === "number" && p.duration_ms >= 0) dur = p.duration_ms;
+    } else if (ev.kind === "router_decision") {
+      label = routerDecisionSummary(ev.payload);
+      isError = ev.payload.phase === "failed" || ev.payload.action === "error";
+    } else if (ev.kind === "router_model_call") {
+      label = routerModelCallSummary(ev.payload);
+      dur = ev.payload.duration_ms;
+      isError = ev.payload.status === "failed";
     } else if (ev.kind === "message_error") {
       isError = true;
     } else if (ev.kind === "cross_session_message") {

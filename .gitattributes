@@ -3,6 +3,7 @@
 # 应用启动报 "migration N was previously applied but has been modified"。
 # 锁定 LF：编译期嵌入、运行期校验、DB 记录三者换行符一致，跨平台稳定。
 packages/app/src-tauri/src/db/migrations/*.sql text eol=lf
+packages/app/src-tauri/src/db/migration_compat/*.sql text eol=lf
 
 # 源码统一 LF：Windows core.autocrlf=true 会让工作区 .rs/.ts 等变 CRLF，
 # 与 LF 编辑的文件混存 → git diff 反复报「LF will be replaced by CRLF」噪声，

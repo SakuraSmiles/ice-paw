@@ -53,6 +53,31 @@ pub async fn append(
     Ok(result.last_insert_rowid())
 }
 
+/// Append a new fact in a caller-owned transaction, alongside its projection.
+/// Existing append/read/replay semantics stay unchanged: INSERT only, a new
+/// monotonically increasing per-session sequence, and no event replacement.
+/// Publish the event-bus notification only after the caller commits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn append_on(
+    connection: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    kind: &str,
+    actor: &str,
+    turn_id: Option<&str>,
+    message_id: Option<&str>,
+    payload: &str,
+) -> AppResult<i64> {
+    let result = sqlx::query(
+        "INSERT INTO session_events \
+         (session_id, seq, kind, actor, turn_id, message_id, payload) \
+         VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = ?), ?, ?, ?, ?, ?)",
+    )
+    .bind(session_id).bind(session_id).bind(kind).bind(actor)
+    .bind(turn_id).bind(message_id).bind(payload)
+    .execute(connection).await?;
+    Ok(result.last_insert_rowid())
+}
+
 /// 按 seq 正序读取一个会话的事件流（回放序）。
 ///
 /// `limit` 为 `None` 时全量；Phase 1 derive 与 Trajectory 导出共用本入口。
@@ -475,7 +500,7 @@ pub async fn count_turns_before(
     let (n,): (i64,) = sqlx::query_as(
         "SELECT COUNT(DISTINCT COALESCE(turn_id, '')) FROM session_events
           WHERE session_id = ? AND seq < ?
-            AND NOT (turn_id IS NULL AND kind = 'channel_coordinator')
+            AND NOT (turn_id IS NULL AND kind IN ('channel_coordinator', 'channel_router_migrated'))
             AND (turn_id IS NULL OR (turn_id NOT LIKE 'chain:%'
                 AND turn_id NOT LIKE 'cross:%' AND turn_id NOT LIKE 'election:%'))",
     )

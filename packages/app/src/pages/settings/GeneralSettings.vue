@@ -17,7 +17,7 @@
   - 图标一律 @lucide/vue（HelpCircle/FolderOpen/LocateFixed/ChevronDown...）
 -->
 <script setup lang="ts">
-import { ref, computed, onMounted, onActivated, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onActivated, onDeactivated, onUnmounted } from "vue";
 import draggable from "vuedraggable";
 import { open } from "@tauri-apps/plugin-dialog";
 import { bridge } from "../../api/bridge";
@@ -26,6 +26,7 @@ import { msgOf, stripInvokePrefix } from "../../utils/errors";
 import ErrorBanner from "../../components/common/ErrorBanner.vue";
 import Combobox from "../../components/common/Combobox.vue";
 import EmbedSwitchOverlay from "../../components/common/EmbedSwitchOverlay.vue";
+import RouterModelSettings from "../../components/common/RouterModelSettings.vue";
 import type { ComboboxItem } from "../../components/common/Combobox.vue";
 import { useProviders } from "../../composables/useProviders";
 import { useClickOutside } from "../../composables/useClickOutside";
@@ -38,6 +39,17 @@ import type { UserPreferences } from "../../types";
 
 const prefs = ref<UserPreferences>({});
 const loading = ref(true);
+const refreshing = ref(false);
+let loaded = false;
+let loadRequest = 0;
+let preferenceRevision = 0;
+let preferenceWrites = 0;
+
+function beginPreferenceWrite() {
+  preferenceRevision++;
+  preferenceWrites++;
+  return () => { preferenceWrites--; preferenceRevision++; };
+}
 // 页级数据源失败（UI-2 banner 形态）：prefs 不可信时全页表态，防照空表单误配置
 const loadError = ref<string | null>(null);
 // 卡级 inline 错误位（动作/落库失败）：key = 'workspaceOpen'|'workspaceSave'|'timezone'|'vision'|'embedding'|'datadir'
@@ -55,9 +67,10 @@ onUnmounted(() => { shortTimers.forEach(clearTimeout); shortTimers.clear(); });
 const workspace = ref("");
 const timezone = ref("");
 const visionIds = ref<string[]>([]);
+const visionDragging = ref(false);
 const embeddingId = ref("");
 
-/** prefs 回填即时态（无草稿可保——值即真相，刷新即覆盖为最新持久化值） */
+/** 只接受仍有效的读取快照；在途保存和本地未提交选择由 load 的守卫保留。 */
 function applyPrefs(raw: UserPreferences) {
   // 统一为 / 分隔符（后端 Windows 返回 \）
   if (raw.default_workspace_path) {
@@ -70,21 +83,44 @@ function applyPrefs(raw: UserPreferences) {
   embeddingId.value = raw.embedding_profile_id ?? "";
 }
 
+async function saveRouterModelProfile(id: string | null) {
+  const finish = beginPreferenceWrite();
+  try {
+    await bridge.preferences.set("router_model_profile_id", id);
+    prefs.value = { ...prefs.value, router_model_profile_id: id };
+  } finally {
+    finish();
+  }
+}
+
 async function load() {
-  loading.value = true;
-  loadError.value = null;
+  const request = ++loadRequest;
+  const revision = preferenceRevision;
+  const background = loaded;
+  loading.value = !background;
+  refreshing.value = background;
+  if (!background) loadError.value = null;
   try {
     const [raw] = await Promise.all([
       bridge.preferences.get(),
       loadProviders(),
       sharedLoad(),
     ]);
+    if (request !== loadRequest || revision !== preferenceRevision || preferenceWrites
+      || pendingSwitch.value || rebuilding.value || visionDragging.value || visionIds.value.includes("")) return;
     applyPrefs(raw);
+    loaded = true;
+    loadError.value = null;
   } catch (e) {
     console.error("加载设置失败:", e);
-    loadError.value = stripInvokePrefix(msgOf(e));
+    if (request === loadRequest && revision === preferenceRevision && !background) {
+      loadError.value = stripInvokePrefix(msgOf(e));
+    }
   } finally {
-    loading.value = false;
+    if (request === loadRequest) {
+      loading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
@@ -107,6 +143,7 @@ async function pickDirectory() {
 
 /** 工作空间：落库成功才更新回显（非乐观）；失败记卡级错误 + retry */
 async function commitWorkspace(p: string) {
+  const finish = beginPreferenceWrite();
   delete saveErrors.value.workspaceSave;
   try {
     await bridge.preferences.set("default_workspace_path", p);
@@ -114,6 +151,8 @@ async function commitWorkspace(p: string) {
   } catch (e) {
     console.error("保存工作空间失败:", e);
     saveErrors.value.workspaceSave = { msg: stripInvokePrefix(msgOf(e)), retry: () => void commitWorkspace(p) };
+  } finally {
+    finish();
   }
 }
 
@@ -158,15 +197,21 @@ onMounted(loadDataDir);
 // KeepAlive 瞬态清理：测试态是「刚操作过」的即时反馈，回到本页时已过期。
 // 同时刷新即时态（legacy 迁移状态/引用实体可能在其他页变化——模型页增删
 // profile 等；即时生效模式下无草稿，刷新即覆盖为最新持久化值）。
-onActivated(async () => {
-  visionTests.value = {};
-  embedTest.value = { status: "idle" };
-  try {
-    applyPrefs(await bridge.preferences.get());
-  } catch {
-    // 刷新失败保留旧值（页面已可用，不整页报错）
-  }
+let activatedOnce = false;
+onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return; }
+  if (embedTest.value.status !== "testing") embedTest.value = { status: "idle" };
+  void load();
 });
+function invalidateLoad() {
+  loadRequest++;
+  loading.value = false;
+  refreshing.value = false;
+  visionDragging.value = false;
+  clearVisionTests();
+}
+onDeactivated(invalidateLoad);
+onUnmounted(invalidateLoad);
 
 // =========================================================================
 // 模型引用目录（实体在「设置-模型」维护；本页管用哪个）
@@ -199,7 +244,25 @@ function okFailMsg(t: TestState): string {
 // =========================================================================
 // 卡 2：视觉读取（profile 引用链——主模型 + 降级 N；即时落库）
 // =========================================================================
-const visionTests = ref<Record<number, TestState>>({});
+// 测试属于模型配置，不属于链中的位置；每次请求独立令牌阻止迟到结果覆盖新测试。
+const visionTests = ref(new Map<string, TestState>());
+const visionTestRequests = new Map<string, symbol>();
+
+function clearVisionTests() {
+  visionTests.value.clear();
+  visionTestRequests.clear();
+}
+
+// 删除/替换立即使旧请求失效，移除后再添加同一 ID 也不复活旧结果。
+// 链操作（包括 draggable 的 modelValue）整替数组，调序不影响仍在链中的 ID。
+watch(visionIds, (ids) => {
+  const retained = new Set(ids);
+  for (const id of visionTests.value.keys()) {
+    if (retained.has(id)) continue;
+    visionTests.value.delete(id);
+    visionTestRequests.delete(id);
+  }
+}, { flush: "sync" });
 
 /** 旧版视觉配置仍在生效（vision_profile_ids 未落且旧字段有值）——读侧回落中 */
 const legacyVisionActive = computed(() => {
@@ -210,6 +273,7 @@ const legacyVisionActive = computed(() => {
 /** 引用链即时提交：过滤空占位行后落库（Some=权威，含 [] = 显式清空）；
     乐观回显（Combobox 选中即显），失败留新值 + 卡级错误 retry，不回滚 */
 async function commitVision(next: string[]) {
+  const finish = beginPreferenceWrite();
   delete saveErrors.value.vision;
   const ids = next.filter((id) => id !== "");
   try {
@@ -217,6 +281,8 @@ async function commitVision(next: string[]) {
     visionIds.value = ids; // 空占位行随提交消解
   } catch (e) {
     saveErrors.value.vision = { msg: stripInvokePrefix(msgOf(e)), retry: () => void commitVision(next) };
+  } finally {
+    finish();
   }
 }
 
@@ -237,6 +303,7 @@ function removeChain(i: number) {
 function addChainEntry() {
   // 本地空占位行：选值后即时落库；空引用无信息量，永不落库
   if (visionIds.value.includes("")) return; // 已有未选占位行，不再重复加
+  preferenceRevision++;
   visionIds.value = [...visionIds.value, ""];
 }
 
@@ -244,27 +311,38 @@ function addChainEntry() {
 const chainItemKey = (id: string) => id || "__empty__";
 
 /** 拖拽调序结束 → 立即落库（v-model 已把 visionIds 换成新序） */
+function onChainDragStart() {
+  visionDragging.value = true;
+  preferenceRevision++;
+}
+
 function onChainDragEnd() {
+  visionDragging.value = false;
   void commitVision(visionIds.value);
 }
 
-async function testVisionAt(i: number) {
-  const id = visionIds.value[i];
-  if (!id) return;
-  visionTests.value[i] = { status: "testing" };
+async function testVision(id: string) {
+  if (!id || !visionIds.value.includes(id)) return;
+  const request = Symbol(id);
+  visionTestRequests.set(id, request);
+  visionTests.value.set(id, { status: "testing" });
   try {
     const r = await bridge.modelProfiles.testVision(id);
-    visionTests.value[i] = { status: "ok", msg: `${r.latency_ms} ms · ${r.sample || "（空回复）"}` };
+    if (visionTestRequests.get(id) !== request) return;
+    visionTests.value.set(id, { status: "ok", msg: `${r.latency_ms} ms · ${r.sample || "（空回复）"}` });
   } catch (e) {
-    visionTests.value[i] = { status: "fail", msg: msgOf(e) };
+    if (visionTestRequests.get(id) !== request) return;
+    visionTests.value.set(id, { status: "fail", msg: msgOf(e) });
+  } finally {
+    if (visionTestRequests.get(id) === request) visionTestRequests.delete(id);
   }
 }
 
-function visionTestOf(i: number): TestState {
-  return visionTests.value[i] ?? { status: "idle" };
+function visionTestOf(id: string): TestState {
+  return visionTests.value.get(id) ?? { status: "idle" };
 }
-function visionTestMsgOf(i: number): string {
-  return okFailMsg(visionTestOf(i));
+function visionTestMsgOf(id: string): string {
+  return okFailMsg(visionTestOf(id));
 }
 
 // =========================================================================
@@ -295,6 +373,7 @@ function embeddingLabelOf(id: string): string {
     首次启用 / 空引用被替换 → 直接提交（停用保留向量，另见 stopEmbedding） */
 function onEmbeddingPick(v: string) {
   if (!profiles.value.some((p) => p.id === v)) return; // 手输不匹配 → 忽略
+  preferenceRevision++;
   const prev = embeddingId.value;
   embeddingId.value = v; // 乐观回显（Combobox 选中即显，回显恒随 modelValue）
   if (isLiveProfile(prev) && v && v !== prev) {
@@ -314,6 +393,7 @@ function stopEmbedding() {
 
 /** 提交引用到偏好（不含重建——重建在 confirmEmbeddingSwitch 里） */
 async function commitEmbedding(to: string) {
+  const finish = beginPreferenceWrite();
   delete saveErrors.value.embedding;
   embedTest.value = { status: "idle" };
   try {
@@ -321,6 +401,8 @@ async function commitEmbedding(to: string) {
     embeddingId.value = to;
   } catch (e) {
     saveErrors.value.embedding = { msg: stripInvokePrefix(msgOf(e)), retry: () => void commitEmbedding(to) };
+  } finally {
+    finish();
   }
 }
 
@@ -344,6 +426,7 @@ const switchError = ref<string | null>(null);
 const switchInfo = ref<string | null>(null);
 
 function cancelPending() {
+  preferenceRevision++;
   // 取消 = 回滚乐观回显（选择未成为提交点）
   const ps = pendingSwitch.value;
   if (ps) embeddingId.value = ps.prevId;
@@ -356,6 +439,7 @@ function cancelPending() {
 async function confirmEmbeddingSwitch() {
   const ps = pendingSwitch.value;
   if (!ps) return;
+  preferenceRevision++;
   rebuilding.value = true;
   switchError.value = null;
   try {
@@ -378,6 +462,7 @@ async function confirmEmbeddingSwitch() {
     switchError.value = `已切换到新配置，但向量重建失败：${stripInvokePrefix(msgOf(e))}——可修正配置后重新测试；索引将在下次文档变更时按新配置生成`;
   } finally {
     rebuilding.value = false;
+    preferenceRevision++;
   }
 }
 
@@ -514,6 +599,7 @@ const currentTzDisplay = computed(() => {
 
 /** 时区即时提交：落库成功才更新回显（非乐观）+ 同步全局；失败记卡级错误 + retry */
 async function commitTimezone(tz: string) {
+  const finish = beginPreferenceWrite();
   delete saveErrors.value.timezone;
   try {
     await bridge.preferences.set("timezone", tz);
@@ -522,6 +608,8 @@ async function commitTimezone(tz: string) {
   } catch (e) {
     console.error("保存时区失败:", e);
     saveErrors.value.timezone = { msg: stripInvokePrefix(msgOf(e)), retry: () => void commitTimezone(tz) };
+  } finally {
+    finish();
   }
 }
 
@@ -601,6 +689,7 @@ const hasFilterResults = computed(() => {
 
 <template>
   <div class="settings-content-inner">
+    <div v-if="refreshing" class="refresh-progress" role="progressbar" aria-label="正在刷新设置" />
     <div class="content-header">
       <div class="content-heading">
         <h2 class="content-title">通用设置</h2>
@@ -784,6 +873,7 @@ const hasFilterResults = computed(() => {
             handle=".vision-drag"
             :animation="150"
             class="vision-chain"
+            @start="onChainDragStart"
             @end="onChainDragEnd"
           >
             <template #item="{ element: id, index }">
@@ -803,13 +893,13 @@ const hasFilterResults = computed(() => {
                   </div>
                   <button
                     class="btn"
-                    :disabled="visionTestOf(index).status === 'testing' || !id"
+                    :disabled="visionTestOf(id).status === 'testing' || !id"
                     title="用此配置代读 1×1 探针图（端点 + Key + 模型三合一验证）"
-                    @click="testVisionAt(index)"
+                    @click="testVision(id)"
                   >
-                    <Loader2 v-if="visionTestOf(index).status === 'testing'" :size="14" class="spin" />
+                    <Loader2 v-if="visionTestOf(id).status === 'testing'" :size="14" class="spin" />
                     <FlaskConical v-else :size="14" />
-                    {{ visionTestOf(index).status === "testing" ? "测试中…" : "测试" }}
+                    {{ visionTestOf(id).status === "testing" ? "测试中…" : "测试" }}
                   </button>
                   <button class="vision-icon-btn" title="移除此引用" @click="removeChain(index)">
                     <Trash2 :size="14" />
@@ -819,10 +909,10 @@ const hasFilterResults = computed(() => {
                   <X :size="14" class="test-fail-icon" />
                   <span class="test-fail-text">该配置已被删除——请重新选择，或移除本条</span>
                 </div>
-                <div v-else-if="visionTestOf(index).status === 'ok' || visionTestOf(index).status === 'fail'" class="test-result">
-                  <Check v-if="visionTestOf(index).status === 'ok'" :size="14" class="test-ok-icon" />
+                <div v-else-if="visionTestOf(id).status === 'ok' || visionTestOf(id).status === 'fail'" class="test-result">
+                  <Check v-if="visionTestOf(id).status === 'ok'" :size="14" class="test-ok-icon" />
                   <X v-else :size="14" class="test-fail-icon" />
-                  <span :class="visionTestOf(index).status === 'ok' ? 'test-ok-text' : 'test-fail-text'" :title="visionTestMsgOf(index)">{{ visionTestMsgOf(index) }}</span>
+                  <span :class="visionTestOf(id).status === 'ok' ? 'test-ok-text' : 'test-fail-text'" :title="visionTestMsgOf(id)">{{ visionTestMsgOf(id) }}</span>
                 </div>
               </div>
             </template>
@@ -900,6 +990,17 @@ const hasFilterResults = computed(() => {
         />
       </section>
 
+      <section class="ds-section">
+        <div class="section-head">
+          <div class="section-head-row">
+            <span class="section-num" aria-hidden="true">04</span>
+            <h3 class="section-title">默认 Router 模型</h3>
+            <span class="section-head-line" aria-hidden="true"></span>
+          </div>
+        </div>
+        <RouterModelSettings :global-profile-id="prefs?.router_model_profile_id ?? null" :save-global-profile="saveRouterModelProfile" />
+      </section>
+
       </div>
     </template>
 
@@ -925,12 +1026,18 @@ const hasFilterResults = computed(() => {
 
 /* ===== 页面布局 ===== */
 .settings-content-inner {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   padding: 0;
   min-height: 0;
 }
+
+.refresh-progress { position: absolute; inset: 0 0 auto; height: 2px; overflow: hidden; pointer-events: none; background: var(--ip-primary-100); }
+.refresh-progress::after { content: ""; display: block; width: 30%; height: 100%; background: var(--ip-primary-500); animation: settings-refresh 1.2s linear infinite; }
+@keyframes settings-refresh { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
+@media (prefers-reduced-motion: reduce) { .refresh-progress::after { width: 100%; animation: none; } }
 
 .content-header {
   display: flex;

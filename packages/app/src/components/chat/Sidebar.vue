@@ -7,7 +7,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
 import { useProjectStore } from "../../stores/project";
 import { TASK_SCOPE } from "../../stores/project";
-import { parseDbTime, timeAgo } from "../../utils/time";
+import { formatDate, formatTime, parseDbTime, timeAgo } from "../../utils/time";
 import ErrorBanner from "../common/ErrorBanner.vue";
 import { msgOf, stripInvokePrefix } from "../../utils/errors";
 import { loadLastSession, planRestore } from "../../utils/sessionRestore";
@@ -25,6 +25,7 @@ import { PanelLeftClose, PanelLeftOpen, MessagesSquare, Settings, Hash, Star, Sp
 import { useEscapeStack } from "../../composables/useEscapeStack";
 import { reportBootProgress, rosterAppend, onRosterDone } from "../../utils/bootProgress";
 import { convDisplayTitle } from "../../utils/refs";
+import { PROJECT_COLLABORATION_LABEL, projectCollaborationTitle } from "../../utils/projectCollaboration";
 
 const router = useRouter();
 const project = useProjectStore();
@@ -114,6 +115,9 @@ const { isDark, toggleTheme } = useTheme();
 // =========================================================================
 const {
   width: sidebarWidth,
+  minWidth: sidebarMinWidth,
+  maxWidth: sidebarMaxWidth,
+  resizeByKeyboard: resizeSidebarByKeyboard,
   startDrag: startSidebarDrag,
   reset: resetSidebarWidth,
 } = useResizablePanel({ key: "sidebar", default: 320, min: 280, max: 380, dir: 1 });
@@ -216,6 +220,7 @@ const chat = useChatStore();
 
 function phaseShort(convId: string): string {
   const p = chat.phaseOfConv(convId);
+  if (chat.streamOf(convId)?.routerActive && p?.phase !== "awaiting_approval" && p?.phase !== "awaiting_choice") return "调度中";
   return p ? phaseShortLabel(p) : "生成中";
 }
 const agent = useAgentStore();
@@ -276,8 +281,8 @@ const scopedConversations = computed(() => {
 });
 
 // =========================================================================
-// 频道 v1（§6.1 侧栏形态）：项目 scope = 活频道一行（未开启给「开启频道」
-// 懒建入口）；散落 scope = 归档频道列表（原项目已删除的只读频道，无则区块
+// 项目协作：当前项目内使用固定功能名；历史标题只在跨项目/归档语境辅助区分。
+// 散落 scope = 归档频道列表（原项目已删除的只读频道，无则区块
 // 隐藏）。频道不进 isUserChat 过滤（kind='channel'），恒由本区块独占渲染。
 // =========================================================================
 /** 当前项目 scope 的活频道（部分唯一索引保证至多一条；null = 未开启） */
@@ -289,6 +294,29 @@ const scopeChannel = computed(() => {
       (c) => c.kind === "channel" && c.project_id === pid && !c.archived_at,
     ) ?? null
   );
+});
+
+/** 等待用户优先于运行态；真实待办即使没有流式桶也必须可见。 */
+const scopeCollaborationStatus = computed(() => {
+  const channel = scopeChannel.value;
+  if (!channel) return null;
+  const phase = chat.phaseOfConv(channel.id)?.phase;
+  if (chat.pendingAuthRequests.has(channel.id) || chat.pendingAskRequests.has(channel.id)
+    || chat.pendingProposals.has(channel.id) || phase === "awaiting_approval" || phase === "awaiting_choice") {
+    return "待你确认";
+  }
+  return chat.streamingConvIds.has(channel.id) ? "进行中" : null;
+});
+
+function channelUpdatedHint(updatedAt: string): string {
+  return `最近更新：${timeAgoLabel(updatedAt)}（${formatDate(updatedAt)} ${formatTime(updatedAt, true)}）`;
+}
+
+const scopeCollaborationHint = computed(() => {
+  const channel = scopeChannel.value;
+  const title = projectCollaborationTitle(channel ?? { id: scopeProjectId.value ?? "" }, project.activeProject?.name);
+  return [title, scopeCollaborationStatus.value, channel ? channelUpdatedHint(channel.updated_at) : null]
+    .filter(Boolean).join("\n");
 });
 
 /** 散落 scope 的归档频道（项目删除 → FK SET NULL 转散落 + archived_at 落时间） */
@@ -319,25 +347,12 @@ async function openChannel() {
       selectConv(view.channel.id);
     }
   } catch (e) {
-    console.error("开启频道失败:", e);
+    console.error("开启项目协作失败:", e);
     channelEnsureError.value = stripInvokePrefix(msgOf(e));
   } finally {
     channelEnsuring.value = false;
   }
 }
-
-/** 频道行 meta：统筹者。权威源 = project.agents 的 role='coordinator'（与
- *  后端 build_view / 路由同源）——**勿读 conv.agent_id**：ensure_channel 的
- *  投影在未选举时刻意回落 joined_at 最早成员（临时投影不阻塞使用），拿它当
- *  统筹者 = 选举前谎报名字（生产实案 2026-09-11 侧栏误显）。 */
-const scopeCoordinator = computed(() => {
-  const pid = scopeProjectId.value;
-  if (pid === null) return null;
-  const id = project.getById(pid)?.agents?.find((a) => a.role === "coordinator")?.agent_id;
-  return id ? (agent.getById(id) ?? null) : null;
-});
-
-const channelCoordinatorName = computed(() => scopeCoordinator.value?.name ?? "待选举");
 
 onMounted(async () => {
   // 「就绪」100% 上报推迟到名册最后一组真正演完（而非三组数据刚注入时）——中心
@@ -396,9 +411,7 @@ function newChat() {
 // 相对时间每分钟自动刷新：nowTick 作为 timeAgo 的响应式依赖，变化时整列重渲染
 const nowTick = ref(Date.now());
 let nowTickInterval: ReturnType<typeof setInterval> | null = null;
-// 统筹位落定回正（channel_coordinator 事件：elected/appointed/removed/failed-over
-// 四动作都发）→ 强制刷新项目列表。agents[].role 是侧栏统筹者显示的权威源，
-// 选举完成时侧栏常驻可见，不回正会一直挂着过期的「待选举」/旧名字。
+// 兼容旧版成员变更通知：只刷新成员数据，不恢复旧执行职责或治理入口。
 let unlistenCoordEvent: (() => void) | null = null;
 onMounted(async () => {
   nowTickInterval = setInterval(() => (nowTick.value = Date.now()), 60000);
@@ -439,7 +452,7 @@ function timeAgoLabel(dateStr: string): string {
          「新建对话/会话列表」边界改为两条语义边界，见下方 before-new-chat） -->
     <div v-if="!collapsed" class="conv-divider after-header"></div>
 
-    <!-- 顶部固定区（顺序拍板 2026-09-10）：项目空间胶囊 → 项目频道 → 新建对话。
+    <!-- 顶部固定区：项目空间胶囊 → 项目协作 → 新建对话。
          搜索框已随频道改版整体移除（无使用场景；rail flyout 内同步移除）。 -->
     <div v-if="!collapsed" class="sidebar-top">
       <!-- 当前项目空间胶囊（开关态内部自持，select/create/manage/open 上交处理） -->
@@ -453,33 +466,26 @@ function timeAgoLabel(dateStr: string): string {
         @open="openProjectDetail"
       />
 
-      <!-- 项目频道（§6.1）：活频道一行 / 未开启给「开启频道」懒建入口；
+      <!-- 项目协作固定功能入口；尚未创建时保留显式开启动作。
            归档频道只在散落 scope 出现（原项目已删除的只读记录） -->
       <div v-if="scopeProjectId && scopeProjectId !== TASK_SCOPE" class="channel-block">
         <button
           v-if="scopeChannel"
-          :class="['conv-item', 'channel-item', { active: isChatRoute && chat.activeConvId === scopeChannel.id, streaming: chat.streamingConvIds.has(scopeChannel.id) }]"
+          :class="['conv-item', 'channel-item', { active: isChatRoute && chat.activeConvId === scopeChannel.id, streaming: scopeCollaborationStatus === '进行中' }]"
+          :aria-current="isChatRoute && chat.activeConvId === scopeChannel.id ? 'page' : undefined"
+          :title="scopeCollaborationHint"
           @click="selectConv(scopeChannel.id)"
         >
           <div class="conv-item-title">
             <Hash :size="14" class="channel-hash" aria-hidden="true" />
-            <span class="conv-name">{{ scopeChannel.title || "项目频道" }}</span>
+            <span class="conv-name">{{ PROJECT_COLLABORATION_LABEL }}</span>
           </div>
-          <div class="conv-meta">
-            <span class="conv-agent-tag">
-              <EntityAvatar
-                v-if="scopeCoordinator"
-                class="conv-agent-avatar"
-                :name="scopeCoordinator.name"
-                :image="scopeCoordinator.avatar ?? null"
-                size="xs"
-              />
-              <span class="conv-agent-name">统筹 · {{ channelCoordinatorName }}</span>
+          <div v-if="scopeCollaborationStatus" class="conv-meta">
+            <span class="stream-indicator" :class="{ 'collaboration-waiting': scopeCollaborationStatus === '待你确认' }">
+              <span v-if="scopeCollaborationStatus === '进行中'" class="stream-bars" aria-hidden="true"><span class="bar"></span><span class="bar"></span><span class="bar"></span></span>
+              <span v-else class="collaboration-status-dot" aria-hidden="true" />
+              {{ scopeCollaborationStatus }}
             </span>
-            <span v-if="chat.streamingConvIds.has(scopeChannel.id)" class="stream-indicator" :title="'正在' + phaseShort(scopeChannel.id) + '…'">
-              <span class="stream-bars"><span class="bar"></span><span class="bar"></span><span class="bar"></span></span>{{ phaseShort(scopeChannel.id) }}
-            </span>
-            <span v-else class="conv-time">{{ timeAgoLabel(scopeChannel.updated_at) }}</span>
           </div>
         </button>
         <button
@@ -490,25 +496,26 @@ function timeAgoLabel(dateStr: string): string {
         >
           <div class="conv-item-title">
             <Hash :size="16" aria-hidden="true" />
-            <span class="conv-name">{{ channelEnsuring ? "开启中…" : "开启频道" }}</span>
+            <span class="conv-name">{{ channelEnsuring ? "开启中…" : "开启项目协作" }}</span>
           </div>
         </button>
-        <ErrorBanner v-if="channelEnsureError" variant="inline" title="开启频道失败" :detail="channelEnsureError" :retry-label="null" />
+        <ErrorBanner v-if="channelEnsureError" variant="inline" title="开启项目协作失败" :detail="channelEnsureError" :retry-label="null" />
       </div>
       <template v-else-if="archivedChannels.length > 0">
         <button
           v-for="c in archivedChannels"
           :key="c.id"
           :class="['conv-item', 'channel-item', { active: isChatRoute && chat.activeConvId === c.id }]"
+          :aria-current="isChatRoute && chat.activeConvId === c.id ? 'page' : undefined"
+          :title="`${projectCollaborationTitle(c)}\n${channelUpdatedHint(c.updated_at)}`"
           @click="selectConv(c.id)"
         >
           <div class="conv-item-title">
             <Hash :size="14" class="channel-hash" aria-hidden="true" />
-            <span class="conv-name">{{ c.title || "项目频道" }}</span>
-            <span class="channel-archived-tag">已归档</span>
+            <span class="conv-name">{{ projectCollaborationTitle(c) }}</span>
           </div>
           <div class="conv-meta">
-            <span class="conv-time">{{ timeAgoLabel(c.updated_at) }}</span>
+            <span class="channel-archived-tag">已归档</span>
           </div>
         </button>
       </template>
@@ -649,13 +656,15 @@ function timeAgoLabel(dateStr: string): string {
           @open="openProjectDetail"
         />
 
-        <!-- 项目频道（散落 scope 隐藏——归档频道无生成态，rail 不给入口；
+        <!-- 项目协作（散落 scope 隐藏——归档频道无生成态，rail 不给入口；
              展开侧栏可从「已归档」列表进入） -->
         <button
-          v-if="scopeProjectId"
-          class="btn-icon"
+          v-if="scopeProjectId && !isTaskScope"
+          class="btn-icon collaboration-rail-btn"
           :class="{ active: isChatRoute && scopeChannel && chat.activeConvId === scopeChannel.id }"
-          title="项目频道"
+          :title="scopeCollaborationHint"
+          :aria-label="scopeCollaborationHint"
+          :disabled="channelEnsuring"
           @click="openChannel"
         >
           <Hash :size="20" />
@@ -760,7 +769,17 @@ function timeAgoLabel(dateStr: string): string {
 
     <!-- 右缘调宽把手（隐形热区，hover 显形；双击重置 320px；收起态无宽度可调故隐藏，
          sidebarWidth 值不动——展开即还原用户上次拖的宽度） -->
-    <PanelResizeHandle v-if="!collapsed" variant="tab" @dragstart="startSidebarDrag" @reset="resetSidebarWidth" />
+    <PanelResizeHandle
+      v-if="!collapsed"
+      variant="tab"
+      label="调整侧栏宽度"
+      :min="sidebarMinWidth"
+      :max="sidebarMaxWidth"
+      :value="sidebarWidth"
+      @dragstart="startSidebarDrag"
+      @reset="resetSidebarWidth"
+      @resizekey="resizeSidebarByKeyboard"
+    />
 
     <!-- Agent 选择器弹窗 -->
     <AgentPicker v-if="showPicker" :agent-ids="pickerAgentIds" @select="onPickAgent" @close="showPicker = false" />
@@ -845,11 +864,11 @@ function timeAgoLabel(dateStr: string): string {
   flex-shrink: 0;
 }
 
-/* ===== 频道 v1 ===== */
+/* ===== 项目频道 ===== */
 .channel-block {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--ip-spacing-1);
 }
 
 /* Hash 图标进文本流：base.css 全局 svg display:block reset 陷阱——必须显式
@@ -863,7 +882,6 @@ function timeAgoLabel(dateStr: string): string {
 /* 归档频道「已归档」标（micro 胶囊，语义中性灰） */
 .channel-archived-tag {
   flex-shrink: 0;
-  margin-left: auto;
   padding: 1px var(--ip-spacing-1_5);
   border-radius: var(--ip-radius-full, 999px);
   background: var(--ip-color-bg-tertiary);
@@ -1069,6 +1087,29 @@ function timeAgoLabel(dateStr: string): string {
   flex-shrink: 0;
 }
 
+/* 项目协作只有功能名和状态：同一行对齐，给归档长标题分配剩余空间。 */
+.channel-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ip-spacing-2);
+  min-height: var(--ip-spacing-10);
+  padding: var(--ip-spacing-2_5) var(--ip-spacing-3);
+}
+.channel-item .conv-item-title {
+  min-width: 0;
+  gap: var(--ip-spacing-1_5);
+}
+.channel-item .conv-name { min-width: 0; }
+.channel-item .conv-meta {
+  width: auto;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+/* 用固定位置的频道图标承载选中态，避免新增圆点挤动标题。 */
+.channel-item.active .conv-item-title::before { content: none; }
+.channel-item.active .channel-hash { color: var(--ip-primary-600); }
+
 /* ===== 正在生成的会话：左侧脉冲条（卡片级动画） + 「生成中」指示 ===== */
 .conv-item.streaming {
   position: relative;
@@ -1098,6 +1139,14 @@ function timeAgoLabel(dateStr: string): string {
   flex-shrink: 0;
   font-size: var(--ip-text-micro-size);
   color: var(--ip-color-primary-tint-text);
+}
+.stream-indicator.collaboration-waiting { color: var(--ip-warning-text); }
+.collaboration-status-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: var(--ip-radius-full);
+  background-color: var(--ip-warning-base);
 }
 /* 三条状「生成中」指示（依次缩放，equalizer/typing 效果） */
 .stream-bars {

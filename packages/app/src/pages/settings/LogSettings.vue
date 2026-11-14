@@ -15,6 +15,9 @@ const AUTO_INTERVAL_MS = 5000;
 
 const rawLines = ref<string[]>([]);
 const loading = ref(false);
+const loaded = ref(false);
+const refreshing = computed(() => loading.value && loaded.value);
+let loadRequest = 0;
 const error = ref("");
 const autoRefresh = ref(false);
 let autoTimer: number | null = null;
@@ -83,17 +86,23 @@ function levelClass(level: string): string {
 }
 
 async function load() {
+  if (loading.value) return;
+  const request = ++loadRequest;
   loading.value = true;
   error.value = "";
   try {
-    rawLines.value = await bridge.logs.get();
+    const lines = await bridge.logs.get();
+    if (request !== loadRequest) return;
+    rawLines.value = lines;
+    loaded.value = true;
     await nextTick();
+    if (request !== loadRequest) return;
     scrollToBottom();
   } catch (e) {
+    if (request !== loadRequest) return;
     error.value = stripInvokePrefix(msgOf(e));
-    rawLines.value = [];
   } finally {
-    loading.value = false;
+    if (request === loadRequest) loading.value = false;
   }
 }
 
@@ -120,20 +129,27 @@ onMounted(load);
 // 周期——隐藏页每 5s 一次 invoke + 全量重渲，永不停止。停用即停、回页按
 // 开关状态重启；onUnmounted 仅作非缓存卸载的兜底。
 onDeactivated(() => {
+  loadRequest++;
+  loading.value = false;
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
 });
+let activatedOnce = false;
 onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return; }
+  void load();
   if (autoRefresh.value && !autoTimer) {
     autoTimer = window.setInterval(load, AUTO_INTERVAL_MS);
   }
 });
 onUnmounted(() => {
+  loadRequest++;
   if (autoTimer) clearInterval(autoTimer);
 });
 </script>
 
 <template>
   <div class="settings-content-inner">
+    <div v-if="refreshing" class="refresh-progress" role="progressbar" aria-label="正在刷新日志" />
     <div class="content-header">
       <div class="content-heading">
         <h2 class="content-title">运行日志</h2>
@@ -181,10 +197,10 @@ onUnmounted(() => {
     <div class="log-area">
       <div class="log-card">
         <!-- 加载中 -->
-        <div v-if="loading && !rawLines.length" class="log-state">加载中…</div>
+        <div v-if="loading && !loaded" class="log-state">加载中…</div>
         <!-- 错误 -->
         <ErrorBanner
-          v-else-if="error"
+          v-if="error"
           variant="banner"
           title="读取日志失败"
           :detail="error"
@@ -192,9 +208,9 @@ onUnmounted(() => {
           @retry="load"
         />
         <!-- 空 -->
-        <div v-else-if="!rawLines.length" class="log-state">暂无日志记录</div>
+        <div v-if="!rawLines.length && !loading && !error" class="log-state">暂无日志记录</div>
         <!-- 日志列表 -->
-        <div v-else ref="bodyRef" class="log-body">
+        <div v-if="rawLines.length" ref="bodyRef" class="log-body">
           <div
             v-for="(entry, i) in entries"
             :key="i"
@@ -217,12 +233,18 @@ onUnmounted(() => {
 
 <style scoped>
 .settings-content-inner {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   padding: 0;
   min-height: 0;
 }
+
+.refresh-progress { position: absolute; inset: 0 0 auto; height: 2px; overflow: hidden; pointer-events: none; background: var(--ip-primary-100); }
+.refresh-progress::after { content: ""; display: block; width: 30%; height: 100%; background: var(--ip-primary-500); animation: settings-refresh 1.2s linear infinite; }
+@keyframes settings-refresh { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
+@media (prefers-reduced-motion: reduce) { .refresh-progress::after { width: 100%; animation: none; } }
 
 /* ===== 头部（与 McpSettings / KbSettings 一致） ===== */
 .content-header {

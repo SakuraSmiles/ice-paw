@@ -22,6 +22,7 @@ const props = withDefaults(defineProps<{
   groups: ComboboxGroup[];
   placeholder?: string;
   disabled?: boolean;
+  ariaLabel?: string;
   /** 目录外名字入口：输入无精确命中时提供「使用 “输入名”」条目 */
   allowCustom?: boolean;
   /** modelValue 无条目命中时的显示值（手输模型名由受控方回显） */
@@ -29,6 +30,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   placeholder: "",
   disabled: false,
+  ariaLabel: undefined,
   allowCustom: false,
   unmatchedLabel: "",
 });
@@ -156,6 +158,7 @@ function onKeydown(e: KeyboardEvent) {
         type="text"
         class="gs-input"
         :placeholder="placeholder"
+        :aria-label="ariaLabel"
         :disabled="disabled"
         @focus="onInputFocus"
         @input="filtering = true"

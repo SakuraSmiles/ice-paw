@@ -8,11 +8,11 @@
 import type { PlanItem } from "../types";
 
 /** 解析委派工具参数（agent_id/task）。流式期间参数逐字到达，解析失败返回 null。 */
-export function parseDelegateInput(input: string): { agentId: string; task: string } | null {
+export function parseDelegateInput(input: string): { agentId: string | null; task: string } | null {
   try {
     const o = JSON.parse(input) as { agent_id?: unknown; task?: unknown };
-    if (o && typeof o.agent_id === "string") {
-      return { agentId: o.agent_id, task: typeof o.task === "string" ? o.task : "" };
+    if (o && (typeof o.agent_id === "string" || typeof o.task === "string")) {
+      return { agentId: typeof o.agent_id === "string" ? o.agent_id : null, task: typeof o.task === "string" ? o.task : "" };
     }
   } catch { /* 参数未接收完/非 JSON */ }
   return null;
@@ -23,9 +23,18 @@ export function parseDelegateInput(input: string): { agentId: string; task: stri
 export function parseDelegateResult(content: string): {
   childConvId: string | null; agentName: string | null;
   finishReason: string | null; rounds: number | null;
+  channelConvId?: string; taskRef?: string; note?: string;
 } | null {
   try {
     const o = JSON.parse(content) as Record<string, unknown>;
+    if (o?.status === "accepted" && typeof o.channel_conversation_id === "string" && o.channel_conversation_id) {
+      return {
+        childConvId: null, agentName: null, finishReason: null, rounds: null,
+        channelConvId: o.channel_conversation_id,
+        taskRef: typeof o.task_ref === "string" ? o.task_ref : undefined,
+        note: typeof o.note === "string" ? o.note : undefined,
+      };
+    }
     if (o && (typeof o.child_conversation_id === "string" || typeof o.agent_name === "string")) {
       return {
         childConvId: typeof o.child_conversation_id === "string" ? o.child_conversation_id : null,

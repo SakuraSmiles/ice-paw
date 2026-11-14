@@ -213,6 +213,7 @@ pub fn derive_history(events: &[SessionEventRow]) -> DeriveResult {
                             // 同回合恒同值，时长是末次终值）
                             existing.turn_duration_ms = p.duration_ms.map(|d| d as i64);
                             existing.sender = p.sender;
+                            existing.incoming_source = p.incoming_source;
                         } else {
                             push_message(
                                 &mut result,
@@ -225,7 +226,7 @@ pub fn derive_history(events: &[SessionEventRow]) -> DeriveResult {
                                     turn_id: ev.turn_id.clone(),
                                     first_seq: seq,
                                     last_seq: seq,
-                                    incoming_source: None,
+                                    incoming_source: p.incoming_source,
                                     sender: p.sender,
                                     turn_duration_ms: p.duration_ms.map(|d| d as i64),
                                 },
@@ -268,8 +269,13 @@ pub fn derive_history(events: &[SessionEventRow]) -> DeriveResult {
             | "channel_election"
             | "channel_coordinator"
             | "channel_mention"
+            | "channel_router_migrated"
             | "worker_spawned"
-            | "worker_lifecycle" => {}
+            | "worker_lifecycle"
+            | "router_decision"
+            | "router_request_submitted"
+            | "router_model_call"
+            | "router_attachment_access" => {}
             other => result.issues.push(DeriveIssue {
                 seq,
                 kind: other.to_string(),

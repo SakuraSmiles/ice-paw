@@ -126,6 +126,9 @@ fn referenced_by(prefs: &UserPreferences, id: &str) -> Option<String> {
     if prefs.embedding_profile_id.as_deref() == Some(id) {
         uses.push("语义检索");
     }
+    if prefs.router_model_profile_id.as_deref() == Some(id) {
+        uses.push("Router 默认模型");
+    }
     if uses.is_empty() {
         None
     } else {
@@ -380,13 +383,25 @@ impl ModelProfileCmd for SqlModelProfileCmd {
         // 检索链在解析时静默跳过（warn 一条用户看不见）
         let prefs = repo::preferences::get_all(&self.pool).await?;
         if let Some(where_used) = referenced_by(&prefs, profile_id) {
+            let settings = if where_used == "Router 默认模型" {
+                "设置 → 通用"
+            } else {
+                "设置 → 模型"
+            };
             return Err(AppError::Validation(format!(
-                "该模型配置正在被「{where_used}」引用，无法删除。请先到「设置 → 模型」解除引用，再回来删除"
+                "该模型配置正在被「{where_used}」引用，无法删除。请先到「{settings}」解除引用，再回来删除"
             )));
         }
         // agent 腿（Phase 2）：主档引用或降级链任一命中即拦——悬空引用虽读侧
         // 降级 legacy 快照继续可用，但「删除成功后 agent 悄悄用旧快照」对用户
         // 不可见，宁拦勿悬
+        let projects: Vec<String> = sqlx::query_scalar("SELECT name FROM projects WHERE router_model_profile_id = ?")
+            .bind(profile_id).fetch_all(&self.pool).await?;
+        if !projects.is_empty() {
+            return Err(AppError::Validation(format!(
+                "该模型配置正在被项目「{}」的 Router 引用，无法删除。请先在项目设置中更换或清除 Router 模型。", projects.join("、")
+            )));
+        }
         let agents = repo::model_profile::agents_referencing(&self.pool, profile_id).await?;
         if !agents.is_empty() {
             let names: Vec<&str> = agents.iter().map(|(_, name)| name.as_str()).collect();

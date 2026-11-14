@@ -146,7 +146,7 @@ pub async fn agents_referencing(
 ) -> AppResult<Vec<(String, String)>> {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, name FROM agents
-          WHERE model_profile_id = ?
+          WHERE (model_profile_id = ? AND agent_kind != 'router')
              OR (fallback_profile_ids IS NOT NULL AND fallback_profile_ids LIKE ?)",
     )
     .bind(profile_id)
@@ -406,14 +406,14 @@ mod tests {
 
     /// 升级路径锁定（2026-09-08 实案）：dev 真机库已应用**旧版 49**（无健康
     /// 三列、无 WHEN 触发器，boot 迁移已落存量数据），健康三列后置进 50——
-    /// 模拟旧库经 boot 同款次序（heal → run）升级后的终态：三列出现、存量行
+    /// 用实际 1..49 迁移建立旧结构，经生产 guard → run 升级后：三列出现、存量行
     /// 原样、触发器已换 WHEN 门控版（健康写入不刷 updated_at）。
     #[tokio::test]
     async fn migration_50_upgrades_legacy_49_database() {
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
         use std::str::FromStr;
 
-        // 裸库：手建旧版 49 schema（与真机 sqlite_master 逐语句一致）
+        // 使用真实迁移登记，不能靠伪造 checksum 再无条件自愈构造旧库。
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
             .unwrap()
             .create_if_missing(true)
@@ -423,163 +423,18 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::query(
-            "CREATE TABLE model_profiles (
-              id TEXT PRIMARY KEY,
-              alias TEXT NOT NULL,
-              provider TEXT NOT NULL,
-              model TEXT NOT NULL,
-              api_key_ref TEXT NOT NULL,
-              base_url TEXT,
-              sort_order INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL DEFAULT (datetime('now')),
-              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // agents 表（01_init 摘录，49 前的形状）：migration 51 起 ALTER agents，
-        // 伪造库须有此表升级路径才跑得通（run 只看登记不看 schema，但 51 真执行）。
-        sqlx::query(
-            "CREATE TABLE agents (
-              id TEXT PRIMARY KEY,
-              name TEXT NOT NULL,
-              provider TEXT NOT NULL,
-              model TEXT NOT NULL,
-              system_prompt TEXT NOT NULL DEFAULT '',
-              api_key_ref TEXT NOT NULL,
-              base_url TEXT,
-              temperature REAL NOT NULL DEFAULT 0.7,
-              max_tokens INTEGER NOT NULL DEFAULT 4096,
-              extra_params TEXT NOT NULL DEFAULT '{}',
-              sort_order INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL DEFAULT (datetime('now')),
-              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // conversations 表（01_init 最小形状）：migration 52 起 ALTER conversations
-        // 加 inbox_policy，伪造库须有此表（同上：run 只看登记，但 52 真执行）。
-        // kind / project_id 列一并带上：migration 54 的部分唯一索引
-        // `ON conversations(project_id) WHERE kind='channel'` 引用两列，
-        // 缺列会让索引创建失败（run 真执行 54）。
-        sqlx::query(
-            "CREATE TABLE conversations (
-              id TEXT PRIMARY KEY,
-              agent_id TEXT NOT NULL,
-              title TEXT NOT NULL DEFAULT '',
-              pinned INTEGER NOT NULL DEFAULT 0,
-              kind TEXT,
-              project_id TEXT,
-              created_at TEXT NOT NULL DEFAULT (datetime('now')),
-              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // messages 表（01_init 最小形状）：migration 53 起 ALTER messages 加
-        // incoming_source（MA-3 来件元数据），伪造库须有此表（同上）。
-        sqlx::query(
-            "CREATE TABLE messages (
-              id TEXT PRIMARY KEY,
-              conversation_id TEXT NOT NULL,
-              role TEXT NOT NULL,
-              content TEXT NOT NULL DEFAULT '',
-              created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("CREATE INDEX idx_model_profiles_sort ON model_profiles(sort_order ASC, created_at ASC)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE TRIGGER trg_model_profiles_upd
-               AFTER UPDATE ON model_profiles
-               BEGIN
-                 UPDATE model_profiles SET updated_at = datetime('now') WHERE id = NEW.id;
-               END",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // 59 号索引在 session_events 上建——伪造库需有该表（真实 49 库由 44 建；
-        // 列集最小化，run 只需要表存在，2026-10-08 补）
-        sqlx::query(
-            "CREATE TABLE session_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                actor TEXT NOT NULL DEFAULT 'user',
-                turn_id TEXT,
-                message_id TEXT,
-                payload TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // mcp_servers 表（migration 60 起 DELETE builtin-thinking/memory 行，
-        // 伪造库须有此表，否则 60 真执行时 no such table；真实 49 库由 25 建）。
-        sqlx::query(
-            "CREATE TABLE mcp_servers (
-              id TEXT PRIMARY KEY,
-              name TEXT NOT NULL,
-              description TEXT NOT NULL DEFAULT '',
-              command TEXT NOT NULL,
-              args TEXT NOT NULL DEFAULT '[]',
-              env TEXT NOT NULL DEFAULT '{}',
-              enabled INTEGER NOT NULL DEFAULT 1,
-              trust_level TEXT NOT NULL DEFAULT 'untrusted',
-              scope TEXT NOT NULL DEFAULT 'global',
-              runtime_kind TEXT NOT NULL DEFAULT 'system',
-              transport TEXT NOT NULL DEFAULT 'stdio',
-              url TEXT,
-              headers TEXT NOT NULL DEFAULT '{}',
-              tool_index INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL DEFAULT (datetime('now')),
-              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // 伪造「1..49 已应用」登记（checksum 乱填 = heal 自愈对象）。run() 只对
-        // 未登记的 50 执行，1..48 的表不存在无妨——run 不校验 schema 只看登记。
-        sqlx::query(
-            "CREATE TABLE _sqlx_migrations (
-                version BIGINT PRIMARY KEY,
-                description TEXT NOT NULL,
-                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                success BOOLEAN NOT NULL,
-                checksum BLOB NOT NULL,
-                execution_time BIGINT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for v in 1..=49i64 {
-            sqlx::query(
-                "INSERT INTO _sqlx_migrations
-                   (version, description, installed_on, success, checksum, execution_time)
-                 VALUES (?, 'legacy', '2026-09-08 00:00:00', 1, X'00', 0)",
-            )
-            .bind(v)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
+        let migrator = sqlx::migrate!("./src/db/migrations");
+        let old_migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                migrator
+                    .iter()
+                    .filter(|m| m.version <= 49)
+                    .cloned()
+                    .collect(),
+            ),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old_migrator.run(&pool).await.unwrap();
 
         // 存量数据（真机 boot 迁移落的形状，created_at/updated_at 固定便于断言）
         sqlx::query(
@@ -592,12 +447,8 @@ mod tests {
         .await
         .unwrap();
 
-        // 模拟 boot 次序（db/mod.rs 同款）：heal 漂移 → heal 缺席 → run
-        let migrator = sqlx::migrate!("./src/db/migrations");
-        crate::db::migrate::heal_checksum_drift(&pool, &migrator).await;
-        crate::db::migrate::heal_dropped_migrations(&pool, &migrator).await;
-        migrator
-            .run(&pool)
+        // 生产入口：先检查完整历史，再在同一事务中升级。
+        crate::db::migration_guard::run(&pool, &migrator)
             .await
             .expect("旧 49 库升级应通过（50 加三列）");
 

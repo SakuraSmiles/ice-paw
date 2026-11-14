@@ -266,6 +266,10 @@ fn parse_before_cursor(raw: Option<serde_json::Value>) -> AppResult<Option<(Stri
 /// 写入新消息
 #[tauri::command]
 pub async fn create_message(state: State<'_, SqlitePool>, input: NewMessage) -> AppResult<Message> {
+    create_message_inner(state.inner(), input).await
+}
+
+async fn create_message_inner(pool: &SqlitePool, input: NewMessage) -> AppResult<Message> {
     if input.conversation_id.trim().is_empty() {
         return Err(crate::error::AppError::Validation(
             "conversation_id 不能为空".into(),
@@ -276,14 +280,78 @@ pub async fn create_message(state: State<'_, SqlitePool>, input: NewMessage) -> 
             "content 不能为空".into(),
         ));
     }
+    super::conversation_cmd::ensure_conversation_content_writable(pool, &input.conversation_id)
+        .await?;
     let id = Uuid::new_v4().to_string();
-    let row = repo::message::create(state.inner(), &id, &input).await?;
+    let row = repo::message::create(pool, &id, &input).await?;
     Ok(Message::from(row))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn router_raw_message_insert_rejects_without_touching_projection_or_events() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./src/db/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agents (id,name,provider,model,api_key_ref) VALUES ('a','test','mock','m','slot')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id,agent_id,kind,updated_at) VALUES ('audit','a','router','2000-01-01 00:00:00'),('chat','a','chat','2000-01-01 00:00:00')").execute(&pool).await.unwrap();
+        repo::session_event::append(
+            &pool,
+            "audit",
+            "router_model_call",
+            "agent:a",
+            Some("turn"),
+            None,
+            r#"{"call_id":"original"}"#,
+        )
+        .await
+        .unwrap();
+        let input = |conversation: &str| NewMessage {
+            conversation_id: conversation.into(),
+            role: "user".into(),
+            content: "不要写入审计".into(),
+            token_count: None,
+            error: None,
+            model: None,
+        };
+        let error = create_message_inner(&pool, input("audit"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::error::AppError::Validation(ref message) if message.contains("审计会话只读"))
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id='audit'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        let updated: String =
+            sqlx::query_scalar("SELECT updated_at FROM conversations WHERE id='audit'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(updated, "2000-01-01 00:00:00");
+        let events: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT seq,payload FROM session_events WHERE session_id='audit' ORDER BY seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(events, vec![(1, r#"{"call_id":"original"}"#.into())]);
+        let message = create_message_inner(&pool, input("chat")).await.unwrap();
+        assert_eq!(message.conversation_id, "chat");
+        assert!(create_message_inner(&pool, input("missing")).await.is_err());
+    }
 
     /// 最小 MessageRow 构造器（models.rs 15 字段全量——sqlx(default) 字段在纯 Rust
     /// 构造时无默认，须显式给值）。

@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::harness::mcp::AuthorizationLevel;
-use crate::infra::path_norm;
+use crate::infra::{auth_path, path_norm};
 
 // =========================================================================
 // PathWhitelistConfig — 路径白名单配置
@@ -34,17 +34,19 @@ pub struct PathWhitelistConfig {
 ///
 /// 规则：
 /// - 白名单为空 → 全部拒绝（安全默认）
-/// - 成员判定经 `path_norm::path_within`（词法归一 + 组件级前缀 + `..` 穿越
-///   消解 + Windows 大小写）——不再手搓字符串 starts_with
+/// - 先解析目标与授权根的真实落点，再经 `path_norm::path_within` 比较组件。
+///   不存在的文件解析已有父目录；无法确定真实位置时不免审批。
 pub fn is_path_allowed(path: &str, config: &PathWhitelistConfig) -> bool {
     if config.allowed_paths.is_empty() {
         return false;
     }
-    let target = Path::new(path);
-    config
-        .allowed_paths
-        .iter()
-        .any(|allowed| path_norm::path_within(target, Path::new(allowed)))
+    let Ok(target) = auth_path::resolve(Path::new(path)) else {
+        return false;
+    };
+    config.allowed_paths.iter().any(|allowed| {
+        auth_path::resolve(Path::new(allowed))
+            .is_ok_and(|root| path_norm::path_within(&target, &root))
+    })
 }
 
 // =========================================================================
@@ -113,9 +115,9 @@ pub struct PathAuthSession {
 /// 四档授权集合（路径族存归一化形式；工具/server 存原样 id）
 #[derive(Debug, Clone, Default)]
 struct AuthGrants {
-    /// 精确路径（auth_cache_key 归一）
+    /// 批准时的真实精确路径（auth_cache_key 归一，不随原链接改指向）
     paths: HashSet<String>,
-    /// 目录（含子目录，path_within 组件级判定；auth_cache_key 归一）
+    /// 批准时的真实目录（含子目录；不再按链接别名扩大授权）
     dirs: Vec<String>,
     /// 工具名（原样，工具名区分大小写）
     tools: HashSet<String>,
@@ -149,15 +151,20 @@ impl PathAuthSession {
         }
         // 目录档：无路径（Confirm 级工具）时只有工具档能覆盖
         if !path.is_empty() {
-            let target = Path::new(path);
+            let Ok(target) = auth_path::resolve(Path::new(path)) else {
+                return false;
+            };
             if grants
                 .dirs
                 .iter()
-                .any(|dir| path_norm::path_within(target, Path::new(dir)))
+                .any(|dir| path_norm::path_within(&target, Path::new(dir)))
             {
                 return true;
             }
-            if grants.paths.contains(&path_norm::auth_cache_key(path)) {
+            if grants
+                .paths
+                .contains(&path_norm::auth_cache_key(&target.to_string_lossy()))
+            {
                 return true;
             }
         }
@@ -166,14 +173,22 @@ impl PathAuthSession {
 
     /// 精确路径入账（「允许本次」档——同一路径再次访问不再弹）
     pub async fn mark_authorized(&self, path: &str) {
-        let key = path_norm::auth_cache_key(path);
+        let Ok(target) = auth_path::resolve(Path::new(path)) else {
+            tracing::warn!(target: "ice_paw.tool_auth", path, "无法解析真实路径，仅批准本次调用，不保留路径授权");
+            return;
+        };
+        let key = path_norm::auth_cache_key(&target.to_string_lossy());
         let mut grants = self.inner.lock().await;
         grants.paths.insert(key);
     }
 
     /// 目录档入账（「允许此目录」——含子目录，会话内免问）
     pub async fn mark_dir_authorized(&self, dir: &str) {
-        let key = path_norm::auth_cache_key(dir);
+        let Ok(target) = auth_path::resolve(Path::new(dir)) else {
+            tracing::warn!(target: "ice_paw.tool_auth", path = dir, "无法解析真实目录，不保留目录授权");
+            return;
+        };
+        let key = path_norm::auth_cache_key(&target.to_string_lossy());
         let mut grants = self.inner.lock().await;
         if !grants.dirs.contains(&key) {
             grants.dirs.push(key);
@@ -644,6 +659,117 @@ mod tests {
         assert!(session.is_authorized("/ws/file.txt", "read_file").await);
         assert!(session.is_authorized("/ws/file.txt/", "read_file").await);
         assert!(!session.is_authorized("/ws/other.txt", "read_file").await);
+    }
+
+    #[tokio::test]
+    async fn directory_links_cannot_borrow_workspace_alias_grants() {
+        use crate::infra::auth_path::test_support::TestTree;
+        let mut tree = TestTree::new();
+        let workspace = tree.dir("workspace");
+        let outside = tree.dir("outside");
+        let link = tree.link_dir("workspace/link", &outside);
+        tree.file("outside/existing.txt");
+        let workspace_config = PathWhitelistConfig {
+            allowed_paths: vec![workspace.to_string_lossy().into_owned()],
+        };
+        let outside_config = PathWhitelistConfig {
+            allowed_paths: vec![outside.to_string_lossy().into_owned()],
+        };
+        let session = PathAuthSession::new();
+        session
+            .mark_dir_authorized(&workspace.to_string_lossy())
+            .await;
+        for name in ["existing.txt", "new/deep/file.txt"] {
+            let request = link.join(name).to_string_lossy().into_owned();
+            assert!(!is_path_allowed(&request, &workspace_config));
+            assert!(!session.is_authorized(&request, "write_file").await);
+            assert!(is_path_allowed(&request, &outside_config));
+        }
+        session
+            .mark_dir_authorized(&outside.to_string_lossy())
+            .await;
+        assert!(
+            session
+                .is_authorized(&link.join("new.txt").to_string_lossy(), "write_file")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_link_paths_records_the_actual_location() {
+        use crate::infra::auth_path::test_support::TestTree;
+        let mut tree = TestTree::new();
+        tree.dir("workspace");
+        let outside = tree.dir("outside");
+        let link = tree.link_dir("workspace/link", &outside);
+        let session = PathAuthSession::new();
+        session
+            .mark_authorized(&link.join("new.txt").to_string_lossy())
+            .await;
+        assert!(
+            session
+                .is_authorized(&outside.join("new.txt").to_string_lossy(), "write_file")
+                .await
+        );
+        assert!(
+            !session
+                .is_authorized(&outside.join("other.txt").to_string_lossy(), "write_file")
+                .await
+        );
+        session.mark_dir_authorized(&link.to_string_lossy()).await;
+        assert!(
+            session
+                .is_authorized(&outside.join("other.txt").to_string_lossy(), "write_file")
+                .await
+        );
+        assert!(
+            !session
+                .is_authorized(
+                    &tree.path("workspace/unrelated.txt").to_string_lossy(),
+                    "write_file"
+                )
+                .await
+        );
+        let changed = tree.dir("another-outside");
+        tree.unlink_dir("workspace/link");
+        tree.link_dir("workspace/link", &changed);
+        assert!(
+            !session
+                .is_authorized(&link.join("new.txt").to_string_lossy(), "write_file")
+                .await
+        );
+        assert!(
+            !session
+                .is_authorized(&link.join("other.txt").to_string_lossy(), "write_file")
+                .await
+        );
+        assert!(
+            session
+                .is_authorized(&outside.join("new.txt").to_string_lossy(), "write_file")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolvable_paths_neither_match_nor_create_path_grants() {
+        use crate::infra::auth_path::test_support::TestTree;
+        let tree = TestTree::new();
+        tree.file("not-a-directory");
+        let impossible = tree
+            .path("not-a-directory/child.txt")
+            .to_string_lossy()
+            .into_owned();
+        let config = PathWhitelistConfig {
+            allowed_paths: vec![tree.root.to_string_lossy().into_owned()],
+        };
+        assert!(!is_path_allowed(&impossible, &config));
+        let session = PathAuthSession::new();
+        session.mark_authorized(&impossible).await;
+        session.mark_dir_authorized(&impossible).await;
+        assert!(session.is_empty().await);
+        assert!(!session.is_authorized(&impossible, "write_file").await);
+        session.mark_tool_authorized("write_file").await;
+        assert!(session.is_authorized(&impossible, "write_file").await);
     }
 
     #[tokio::test]

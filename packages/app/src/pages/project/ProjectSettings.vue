@@ -12,6 +12,8 @@ import ProjectBasicForm from "../../components/project/ProjectBasicForm.vue";
 import ProjectMembersChips from "../../components/project/ProjectMembersChips.vue";
 import ProjectContextEditor from "../../components/project/ProjectContextEditor.vue";
 import ErrorBanner from "../../components/common/ErrorBanner.vue";
+import ModalOverlay from "../../components/common/ModalOverlay.vue";
+import RouterModelSettings from "../../components/common/RouterModelSettings.vue";
 import { msgOf, stripInvokePrefix } from "../../utils/errors";
 
 const route = useRoute();
@@ -162,6 +164,11 @@ async function archive() {
       <ProjectContextEditor :project-id="projectId" />
     </section>
 
+    <section class="settings-card">
+      <h3 class="card-title">Router 模型</h3>
+      <RouterModelSettings :project-id="projectId" />
+    </section>
+
     <section class="settings-card danger-zone">
       <h3 class="card-title">危险区</h3>
       <p class="card-hint">归档后项目及会话从列表收起，可随时在项目页「已归档」恢复</p>
@@ -170,18 +177,18 @@ async function archive() {
 
     <!-- 归档确认弹窗（ProjectList 同款视觉） -->
     <Transition name="overlay">
-      <div v-if="confirmArchive" class="perm-overlay" @click.self="confirmArchive = false">
+      <ModalOverlay v-if="confirmArchive" class="perm-overlay" :label="`归档「${current.name}」`" :dismissible="!archiving" @close="confirmArchive = false">
         <div class="perm-panel" @click.stop>
           <h3 class="perm-title">归档「{{ current.name }}」？</h3>
           <p class="perm-desc">项目及其会话会从列表收起，可随时在项目页「已归档」恢复。</p>
           <div class="perm-actions">
-            <button class="btn-link" @click="confirmArchive = false">取消</button>
+            <button class="btn-link" :disabled="archiving" @click="confirmArchive = false">取消</button>
             <button class="btn btn-sm btn-confirm" :disabled="archiving" @click="archive">
               {{ archiving ? "归档中" : "确认归档" }}
             </button>
           </div>
         </div>
-      </div>
+      </ModalOverlay>
     </Transition>
   </div>
   <!-- 死端兜底（正常不可达：外层布局的 loadError 已先接管；此处防内层缓存

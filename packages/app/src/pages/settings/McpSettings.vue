@@ -16,8 +16,13 @@ const loading = ref(true);
 const loadError = ref<string | null>(null);
 const nodeAvailable = ref(true);
 const lastLoadTime = ref(0);
+const hasLoaded = ref(false);
+let active = true;
+let unmounted = false;
+let reloadGeneration = 0;
 
 async function reload() {
+  const generation = ++reloadGeneration;
   loadError.value = null;
   loading.value = true;
   try {
@@ -25,6 +30,7 @@ async function reload() {
       bridge.mcp.list(),
       bridge.mcp.listBuiltinTools(),
     ]);
+    if (unmounted || generation !== reloadGeneration) return;
     servers.value = serverList;
     builtinTools.value = builtins
       // 平台元工具补位行不进本清单（Y4：它们随 list_builtin_tools 出口透出
@@ -41,43 +47,48 @@ async function reload() {
       .sort((a, b) => a.name.localeCompare(b.name));
     lastLoadTime.value = Date.now();
   } catch (e) {
+    if (unmounted || generation !== reloadGeneration) return;
     console.error("加载 MCP Server 列表失败:", e);
     loadError.value = stripInvokePrefix(msgOf(e));
   } finally {
-    loading.value = false;
+    if (!unmounted && generation === reloadGeneration) {
+      hasLoaded.value = true;
+      loading.value = false;
+    }
   }
-  bridge.mcp.checkNodejs().then(v => { nodeAvailable.value = v; }).catch(() => {});
+  if (active && !unmounted && generation === reloadGeneration) {
+    startPollIfNeeded();
+    bridge.mcp.checkNodejs().then(v => {
+      if (!unmounted && generation === reloadGeneration) nodeAvailable.value = v;
+    }).catch(() => {});
+  }
 }
 
 // KeepAlive: 超过 30s 才刷新；有 server 在初始化中时自动轮询
-let hasLoaded = false;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-onMounted(async () => {
-  await reload();
-  hasLoaded = true;
-  startPollIfNeeded();
-});
+onMounted(reload);
 onActivated(() => {
-  if (hasLoaded && Date.now() - lastLoadTime.value > 30_000) {
-    reload().then(() => startPollIfNeeded());
-  }
+  active = true;
+  if (hasLoaded.value && Date.now() - lastLoadTime.value > 30_000) void reload();
+  else startPollIfNeeded();
 });
 onDeactivated(() => {
+  active = false;
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 });
 onBeforeUnmount(() => {
+  active = false;
+  unmounted = true;
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 });
 
 function startPollIfNeeded() {
-  if (pollTimer) clearInterval(pollTimer);
-  if (servers.value.some(s => s.status === "starting")) {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (active && !unmounted && !loading.value && servers.value.some(s => s.status === "starting")) {
     pollTimer = setInterval(async () => {
+      if (!active || unmounted || loading.value) return;
       await reload();
-      if (!servers.value.some(s => s.status === "starting")) {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-      }
     }, 2000);
   }
 }
@@ -305,6 +316,7 @@ const filteredBuiltinGroups = computed(() => {
 
 <template>
   <div class="settings-content-inner">
+    <div v-if="loading && hasLoaded" class="refresh-progress" role="progressbar" aria-label="正在刷新工具集" />
     <div class="content-header">
       <div class="content-heading">
         <h2 class="content-title">工具集</h2>
@@ -494,7 +506,9 @@ const filteredBuiltinGroups = computed(() => {
         </div>
       </div>
 
-      <div v-if="loading && !servers.length" class="loading-state">加载中...</div>
+      <div v-if="loading && !hasLoaded" class="loading-skeleton" role="status" aria-label="正在加载工具集">
+        <div v-for="n in 3" :key="n" class="skeleton-row" aria-hidden="true" />
+      </div>
       <ErrorBanner
         v-else-if="loadError && !servers.length"
         variant="banner"
@@ -509,7 +523,7 @@ const filteredBuiltinGroups = computed(() => {
 </template>
 
 <style scoped>
-.settings-content-inner { flex: 1; display: flex; flex-direction: column; padding: 0; min-height: 0; }
+.settings-content-inner { position: relative; flex: 1; display: flex; flex-direction: column; padding: 0; min-height: 0; }
 
 .content-header {
   display: flex; align-items: center;
@@ -624,7 +638,42 @@ const filteredBuiltinGroups = computed(() => {
 .btn-link { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 var(--ip-spacing-2); font-size: var(--ip-text-caption-size); color: var(--ip-color-text-secondary); background: none; border: none; border-radius: var(--ip-radius-md); cursor: pointer; transition: all var(--ip-duration-fast) var(--ip-ease-out); }
 .btn-link:hover { color: var(--ip-primary-600); background-color: var(--ip-color-bg-tertiary); }
 
-.loading-state { padding: var(--ip-spacing-5); text-align: center; color: var(--ip-color-text-tertiary); font-size: var(--ip-text-body-sm-size); }
+.loading-skeleton { display: flex; flex-direction: column; gap: var(--ip-spacing-3); }
+.skeleton-row {
+  height: var(--ip-spacing-16);
+  border-radius: var(--ip-radius-lg);
+  background: linear-gradient(90deg, var(--ip-color-bg-tertiary) 25%, var(--ip-color-bg-secondary) 50%, var(--ip-color-bg-tertiary) 75%);
+  background-size: 200% 100%;
+  animation: settings-shimmer var(--ip-duration-skeleton) linear infinite;
+}
+.refresh-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--ip-spacing-0_5);
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--ip-color-bg-tertiary);
+}
+.refresh-progress::after {
+  content: "";
+  display: block;
+  width: 35%;
+  height: 100%;
+  background: var(--ip-primary-500);
+  animation: settings-refresh var(--ip-duration-skeleton) linear infinite;
+}
+@keyframes settings-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes settings-refresh {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-row, .refresh-progress::after { animation: none; }
+  .refresh-progress::after { width: 100%; }
+}
 .empty-hint { padding: var(--ip-spacing-4) var(--ip-spacing-3); text-align: center; font-size: var(--ip-text-caption-size); color: var(--ip-color-text-tertiary); }
 /* 语义层 warning 三件套（--ip-warning-* 三区同步，暗色自动跟随；U0-10 收编裸 hex） */
 .node-warning { display: flex; align-items: flex-start; gap: var(--ip-spacing-2); margin: 0 0 var(--ip-spacing-3); padding: var(--ip-spacing-2_5) 14px; background: var(--ip-warning-bg); border: 1px solid var(--ip-warning-border); border-radius: var(--ip-radius-md); font-size: var(--ip-text-body-sm-size); color: var(--ip-warning-text); }

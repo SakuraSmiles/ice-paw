@@ -12,7 +12,8 @@ import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import { parseDbTime } from "../utils/time";
 import { formatThinkingMs } from "../utils/format";
-import type { Conversation, Message } from "../types";
+import type { Conversation, Message, ContentBlock } from "../types";
+import { msgOf, stripInvokePrefix } from "../utils/errors";
 import type {
   AuthScope,
   DelegationGrant,
@@ -195,6 +196,7 @@ export const useChatStore = defineStore("chat", () => {
     pageCursor.value = null;
     pagedOnce.value = false;
     msgEpoch.value += 1;
+    const epoch = msgEpoch.value;
     msgLoadError.value = null;
     loadMoreError.value = null;
     try {
@@ -202,7 +204,7 @@ export const useChatStore = defineStore("chat", () => {
       // 竞态守卫（useProjectTrajectory 的 currentId !== pid 同款）：await 期间用户
       // 可能已切到别的会话——A→B 快速切换时 A 的晚到响应会整替 B 的 messages、
       // 同步污染 hasMore/游标。过期响应直接丢弃。
-      if (convId !== activeConvId.value) return;
+      if (convId !== activeConvId.value || epoch !== msgEpoch.value) return;
       // 防御形状：mock/旧返回无 rows 字段时回落空页（hasMore=false 与旧行为一致）
       const rows = Array.isArray(page?.rows) ? page.rows : [];
       messages.value = rows;
@@ -214,7 +216,7 @@ export const useChatStore = defineStore("chat", () => {
     } catch (e) {
       console.error("加载消息列表失败:", e);
       // 只对仍激活的会话表态：过期会话的失败无界面承载（activeConvId 已易主）
-      if (convId === activeConvId.value) {
+      if (convId === activeConvId.value && epoch === msgEpoch.value) {
         msgLoadError.value = {
           msg: e instanceof Error ? e.message : String(e),
           retry: () => loadMessages(convId),
@@ -223,7 +225,7 @@ export const useChatStore = defineStore("chat", () => {
     } finally {
       // 只有仍是激活会话的加载才复位加载态：过期请求清 flag 会把新会话的
       // 「加载中」提前翻成完成（ChatMessages 的滚动恢复 watcher 盯 msgLoading 边沿）。
-      if (convId === activeConvId.value) msgLoading.value = false;
+      if (convId === activeConvId.value && epoch === msgEpoch.value) msgLoading.value = false;
     }
   }
 
@@ -287,6 +289,61 @@ export const useChatStore = defineStore("chat", () => {
   // 与 pendingImages 同生命周期：sendMessage 并块后清空。
   const pendingRefs = ref<PendingRef[]>([]);
 
+  interface ConfigBlockedDraft {
+    epoch: number;
+    conversationEpoch: number;
+    text: string;
+    images: typeof pendingImages.value;
+    files: typeof pendingFiles.value;
+    refs: PendingRef[];
+  }
+  // 配置拦截发生在消息落库前；按会话保留完整输入，文件原字节不能只靠消息块恢复。
+  const configBlockedDrafts = ref(new Map<string, ConfigBlockedDraft[]>());
+  let configDraftEpoch = 0;
+  const configDraftConversationEpochs = new Map<string, number>();
+  const configBlockedDraftCount = computed(() =>
+    activeConvId.value ? configBlockedDrafts.value.get(activeConvId.value)?.length ?? 0 : 0,
+  );
+  const canRestoreConfigDraft = computed(() =>
+    configBlockedDraftCount.value > 0 && !sending.value && !draftText.value
+    && !pendingImages.value.length && !pendingFiles.value.length && !pendingRefs.value.length,
+  );
+  function restoreConfigDraft(): boolean {
+    const cid = activeConvId.value;
+    if (!cid || !canRestoreConfigDraft.value) return false;
+    const queue = configBlockedDrafts.value.get(cid)!;
+    const saved = queue[0];
+    draftText.value = saved.text;
+    pendingImages.value = saved.images;
+    pendingFiles.value = saved.files;
+    pendingRefs.value = saved.refs;
+    if (queue.length === 1) configBlockedDrafts.value.delete(cid);
+    else configBlockedDrafts.value.set(cid, queue.slice(1));
+    return true;
+  }
+  function captureConfigDraft(cid: string, text: string, blocks: ContentBlock[]): ConfigBlockedDraft {
+    const images = pendingImages.value.map((image) => ({ ...image }));
+    const refs = pendingRefs.value.map((entry) => ({ ...entry }));
+    for (const block of blocks) {
+      if (block.type === "image") images.push({ data: block.data, mediaType: block.media_type, name: "图片" });
+      if (block.type === "reference") refs.push({ refKind: block.ref_kind, targetId: block.target_id, display: block.display });
+    }
+    return {
+      epoch: configDraftEpoch, conversationEpoch: configDraftConversationEpochs.get(cid) ?? 0,
+      text, images, files: pendingFiles.value.map((file) => ({ ...file })), refs,
+    };
+  }
+  function recordConfigFailure(cid: string, error: unknown, saved: ConfigBlockedDraft): boolean {
+    const message = stripInvokePrefix(msgOf(error)).replace(/^参数校验失败:\s*/, "");
+    if (!message.startsWith("Agent 配置加载失败：")) return false;
+    // 删除成功或整体重置后，迟到的 IPC 拒绝不能重新挂回已清理的草稿与错误。
+    if (saved.epoch !== configDraftEpoch
+      || saved.conversationEpoch !== (configDraftConversationEpochs.get(cid) ?? 0)) return true;
+    configBlockedDrafts.value.set(cid, [...(configBlockedDrafts.value.get(cid) ?? []), saved]);
+    setConvError(cid, `${message} 本条消息尚未发送，文字与附件已保留，可在输入区恢复。`, "agent.config");
+    return true;
+  }
+
   /** 加入引用 chip；同 kind+target 已存在则不加（返回 false，调用方闪已有 chip 反馈）。*/
   function addPendingRef(ref: PendingRef): boolean {
     if (pendingRefs.value.some((r) => r.refKind === ref.refKind && r.targetId === ref.targetId)) {
@@ -309,6 +366,8 @@ export const useChatStore = defineStore("chat", () => {
    *  投影，组件读点零改动）。 */
   interface SessionStream {
     sending: boolean;
+    /** Router 调度没有模型占位；不能将末条历史 assistant 当成流式消息。 */
+    routerActive: boolean;
     streamingText: string;
     streamingThinking: string;
     streamingToolCalls: Map<string, ToolCallState>;
@@ -330,6 +389,7 @@ export const useChatStore = defineStore("chat", () => {
   function newStream(): SessionStream {
     return {
       sending: false,
+      routerActive: false,
       streamingText: "",
       streamingThinking: "",
       streamingToolCalls: new Map(),
@@ -398,6 +458,7 @@ export const useChatStore = defineStore("chat", () => {
 
   // 全局字段 = 激活桶投影（组件读点零改动；写点收口到 ensureStream 桶操作）
   const sending = computed(() => activeStream.value.sending);
+  const routerActive = computed(() => activeStream.value.routerActive);
   const streamingText = computed(() => activeStream.value.streamingText);
   const lastFinishReason = ref<string | null>(null);
   const currentModel = ref<string | null>(null);
@@ -523,12 +584,23 @@ export const useChatStore = defineStore("chat", () => {
    *  kind 是后端 error_mapping 单一真相源产的 slug（如 `llm.auth`），前端只做
    *  集合匹配挂行动按钮，不重复 substring 分类。
    *  （chat:error 仅在错误属于当前激活会话时才写入；切会话时 computed 自然取目标会话条目）*/
-  const lastErrors = ref<Map<string, { message: string; kind: string }>>(new Map());
+  const lastErrors = ref<Map<string, { message: string; kind: string; agentId?: string }>>(new Map());
+  // 阻塞事实独立于可关闭的错误横幅；只有真正起跑或会话清理才能解除。
+  const configBlockedConvs = ref(new Set<string>());
+  const isConfigBlocked = computed(() =>
+    activeConvId.value ? configBlockedConvs.value.has(activeConvId.value) : false,
+  );
+  function clearConfigBlocked(cid: string) {
+    configBlockedConvs.value.delete(cid);
+  }
   const lastError = computed(() =>
     activeConvId.value ? lastErrors.value.get(activeConvId.value)?.message ?? null : null,
   );
   const lastErrorKind = computed(() =>
     activeConvId.value ? lastErrors.value.get(activeConvId.value)?.kind ?? null : null,
+  );
+  const lastErrorAgentId = computed(() =>
+    activeConvId.value ? lastErrors.value.get(activeConvId.value)?.agentId ?? null : null,
   );
 
   /** 最近一次失败发送的内容（UI-2 批次三：错误横幅「重试」的数据源）。
@@ -537,9 +609,10 @@ export const useChatStore = defineStore("chat", () => {
   const lastFailedSend = ref<{ content: string; blocks: import("../types").ContentBlock[] } | null>(null);
 
   /** 写入会话错误横幅（唯一入口，message 与 kind 成对出现不漂移）。*/
-  function setConvError(cid: string, message: string, kind: string) {
+  function setConvError(cid: string, message: string, kind: string, agentId?: string) {
+    if (kind === "agent.config") configBlockedConvs.value.add(cid);
     const m = new Map(lastErrors.value);
-    m.set(cid, { message, kind });
+    m.set(cid, { message, kind, ...(agentId !== undefined ? { agentId } : {}) });
     lastErrors.value = m;
   }
 
@@ -595,6 +668,7 @@ export const useChatStore = defineStore("chat", () => {
         if (alive) continue; // 后端仍在跑：静默只是没有事件，继续等心跳
         console.warn(`静默超时（60s 无活动且后端确认 ${cid} 无在途任务），重置发送状态`);
         s.sending = false;
+        s.routerActive = false;
         s.sendingConvId = null;
       }
       resetSendTimeout(); // 仍有在途桶则继续守
@@ -715,13 +789,14 @@ export const useChatStore = defineStore("chat", () => {
     if (oldestHit) queuedSteerIds.value.delete(oldestHit);
   }
 
-  async function sendMessage(content: string, contentBlocks?: import("../types").ContentBlock[], mentions?: string[]) {
+  async function sendMessage(content: string, contentBlocks?: ContentBlock[], mentions?: string[], recoveryText = content) {
     if (!activeConvId.value) return;
+    const configDraft = captureConfigDraft(activeConvId.value, recoveryText, contentBlocks ?? []);
     const isChannel = activeConversation.value?.kind === "channel";
     if (sending.value && !isChannel) {
       // Steer（1v1 生成中插话）：后端在会话在途时物化用户消息 + 打断在途回合，
-      // turn_ended 后由 steer watcher 自动续跑新回合。消息无条件成功（DB 积压为
-      // 真相源），返回 msgId 供「排队中」角标定位。乐观插入即时可见（turn B 的
+      // turn_ended 后由 steer watcher 自动续跑新回合。配置预检通过后消息入账（DB
+      // 积压为真相源），返回 msgId 供「排队中」角标定位。乐观插入即时可见（turn B 的
       // chat:start 会权威 loadMessages 整替，零重复）；不重置流式态、不动回合锚点
       //（它们仍归属在途回合 A，由其 chat:done 收尾）。
       const blocks = (contentBlocks ?? []).slice();
@@ -759,8 +834,10 @@ export const useChatStore = defineStore("chat", () => {
         console.error("1v1 插话发送失败:", e);
         const raw = e instanceof Error ? e.message : String(e);
         steerAbortExpected.value = null; // 发送失败无 abort，作废预告
-        lastFailedSend.value = { content, blocks }; // Steer P3 4.1：横幅「重试」钮以它为据（此前 steer 失败无重试出口）
-        setConvError(steerConvId, `请求没有送达（${raw}）。这条消息未发出。`, "send_failed");
+        if (!recordConfigFailure(steerConvId, e, configDraft)) {
+          lastFailedSend.value = { content, blocks }; // Steer P3 4.1：横幅「重试」钮以它为据（此前 steer 失败无重试出口）
+          setConvError(steerConvId, `请求没有送达（${raw}）。这条消息未发出。`, "send_failed");
+        }
       }
       return;
     }
@@ -778,8 +855,10 @@ export const useChatStore = defineStore("chat", () => {
       } catch (e) {
         console.error("频道插话发送失败:", e);
         const raw = e instanceof Error ? e.message : String(e);
-        lastFailedSend.value = { content, blocks }; // Steer P3 4.1：失败可见 + 重试出口
-        setConvError(queuedConvId, `请求没有送达（${raw}）。这条消息未发出。`, "send_failed");
+        if (!recordConfigFailure(queuedConvId, e, configDraft)) {
+          lastFailedSend.value = { content, blocks }; // Steer P3 4.1：失败可见 + 重试出口
+          setConvError(queuedConvId, `请求没有送达（${raw}）。这条消息未发出。`, "send_failed");
+        }
       }
       return;
     }
@@ -852,7 +931,7 @@ export const useChatStore = defineStore("chat", () => {
       // activeConvId：发送在途时切到 B，横幅会挂到 B 头上；bgStreams 的快照不清
       // 则切回 A 时恢复出无机制翻转的幽灵「生成中」（本 catch 已清超时保护），
       // 输入被锁死、只能手点停止。
-      setConvError(roundConvId, detail, "send_failed");
+      if (!recordConfigFailure(roundConvId, e, configDraft)) setConvError(roundConvId, detail, "send_failed");
       streams.value.delete(roundConvId);
       // 回滚乐观插入的用户气泡（后端已拒，这行从未落库，留着会在切回时凭空消失；
       // 已切走时 messages 是新会话列表，跳过整替避免无谓重渲）
@@ -1047,6 +1126,9 @@ export const useChatStore = defineStore("chat", () => {
     const timer = setTimeout(async () => {
       try {
         await bridge.conversations.delete(id);
+        clearConfigBlocked(id);
+        configBlockedDrafts.value.delete(id);
+        configDraftConversationEpochs.set(id, (configDraftConversationEpochs.get(id) ?? 0) + 1);
       } catch (e) {
         console.error("删除会话失败:", e);
         // 后端删除失败：恢复会话回列表（否则 5s 后会话凭空消失、数据仍在）。
@@ -1241,6 +1323,10 @@ export const useChatStore = defineStore("chat", () => {
     // 彻底重置语义：全部流式桶一并清（切空间路径不动桶，彻底重置清）
     streams.value = new Map();
     draftText.value = "";
+    configBlockedDrafts.value.clear();
+    configBlockedConvs.value.clear();
+    configDraftEpoch++;
+    configDraftConversationEpochs.clear();
   }
 
   /** 清除当前选中会话（切项目空间时调用）：保留 conversations 列表与草稿，
@@ -1288,7 +1374,8 @@ export const useChatStore = defineStore("chat", () => {
     activeConvId, activeConversation, highlightConvId,
     messages, msgLoading, hasMore, loadingMore, pagedOnce, pageCursor,
     msgLoadError, loadMoreError,
-    sending, streamingText, draftText, pendingImages, pendingFiles, pendingRefs, lastFinishReason, currentModel,
+    sending, routerActive, streamingText, draftText, pendingImages, pendingFiles, pendingRefs, lastFinishReason, currentModel,
+    configBlockedDraftCount, canRestoreConfigDraft, restoreConfigDraft,
     budget, updateBudget, modelSwitchNotice, updateModelSwitched, lastTurnRounds, switchedTo,
     streamingToolCalls, streamingThinking, summarizing, thinkingStartTime, thinkingDuration, lastThinkingContent, thinkingDurations,
     turnFirstIdx,
@@ -1300,7 +1387,8 @@ export const useChatStore = defineStore("chat", () => {
     streams, ensureStream, streamOf, advancePhase, phaseOfConv,
     pendingAuthRequests, pendingProposals, lastErrors,
     lastFailedSend, clearConvError, setConvError,
-    activeConvAuthRequest, backgroundAuthRequests, pendingProposal, lastError, lastErrorKind,
+    activeConvAuthRequest, backgroundAuthRequests, pendingProposal, lastError, lastErrorKind, lastErrorAgentId,
+    isConfigBlocked, clearConfigBlocked,
     pendingAskRequests, activeConvAskRequest, backgroundAskRequests,
     streamingConvIds,
     loadConversations, selectConversation, loadMessages, loadMoreMessages,

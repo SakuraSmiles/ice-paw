@@ -4,6 +4,15 @@
 // Agent
 // ============================================================================
 
+/** agent.yaml 读取/解析失败；message 为后端脱敏原因与修复建议。 */
+export interface AgentConfigIssue {
+  kind: "read" | "parse";
+  path: string;
+  line: number | null;
+  column: number | null;
+  message: string;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -36,6 +45,8 @@ export interface Agent {
   /** 降级链 profile id（null = 无链；后端批 2 消费） */
   fallback_profile_ids?: string[] | null;
   config_from_file?: boolean;
+  /** null/缺省表示无配置错误；与合法无文件 legacy 状态区分。 */
+  config_issue?: AgentConfigIssue | null;
   /** 生命周期标记（migration 61）：standard=用户常规 / router=项目调度中枢 /
    *  ephemeral=临时 worker。列表/选择器消费一律走 agent store 的 visibleAgents；
    *  undefined 兼容视为 standard（后端旧负载）。 */
@@ -180,7 +191,7 @@ export interface Conversation {
    *  软删除：记录只读保留，散落 scope 侧栏可见「已归档」） */
   archived_at?: string | null;
   auto_approve?: boolean;
-  /** Router 试点模式（批 P3-1，仅频道有意义）：true = 走 router 调度路径 */
+  /** 旧版本读取兼容字段；当前频道统一由 Router 调度，不作为 UI 模式开关。 */
   router_mode?: boolean;
 }
 
@@ -202,14 +213,15 @@ export interface ChannelMemberInfo {
   role: string;
 }
 
-/** 频道视图：频道行（可能已归档）+ 成员 + 统筹者治理位 */
+/** 频道视图：频道行（可能已归档）+ 成员；旧治理字段仅供读取兼容。 */
 export interface ChannelView {
   channel: Conversation | null;
   members: ChannelMemberInfo[];
+  /** 旧版统筹位，当前 UI 不据此展示执行职责。 */
   coordinator_agent_id: string | null;
-  /** 统筹者是否用户手动指定（C5 两档：指定档故障不自动换帅 → 头部出「让系统补选」） */
+  /** 旧版指定状态，当前 UI 不提供任命/罢免。 */
   coordinator_appointed: boolean;
-  /** Router 试点模式开关（批 P3-1） */
+  /** 旧版本读取兼容字段，当前频道不再有模式切换。 */
   router_mode: boolean;
 }
 
@@ -243,6 +255,14 @@ export interface Project {
   created_at: string;
   updated_at: string;
   agents?: ProjectAgent[];
+  router_model_profile_id?: string | null;
+}
+
+export interface ProjectRouterConfig {
+  project_profile_id: string | null;
+  global_profile_id: string | null;
+  effective_profile_id: string | null;
+  source: "project" | "global" | "member" | "none";
 }
 
 /** 创建项目入参（含初始成员 agent_ids，role 默认 member） */
@@ -536,10 +556,79 @@ export type SessionEvent =
   | (SessionEventBase & { kind: "cross_session_message_settled"; payload: CrossSessionMessageSettledPayload })
   | (SessionEventBase & { kind: "channel_election"; payload: ChannelElectionPayload })
   | (SessionEventBase & { kind: "channel_coordinator"; payload: ChannelCoordinatorPayload })
+  | (SessionEventBase & { kind: "channel_router_migrated"; payload: ChannelRouterMigratedPayload })
   | (SessionEventBase & { kind: "channel_mention"; payload: ChannelMentionPayload })
+  | (SessionEventBase & { kind: "router_decision"; payload: RouterDecisionPayload })
+  | (SessionEventBase & { kind: "router_attachment_access"; payload: RouterAttachmentAccessPayload })
+  | (SessionEventBase & { kind: "router_request_submitted"; payload: RouterRequestSubmittedPayload })
+  | (SessionEventBase & { kind: "router_model_call"; payload: RouterModelCallPayload })
   | (SessionEventBase & { kind: "worker_spawned"; payload: WorkerSpawnedPayload })
   | (SessionEventBase & { kind: "worker_lifecycle"; payload: WorkerLifecyclePayload })
   | (SessionEventBase & { kind: "context_breakdown"; payload: ContextBreakdownPayload });
+
+/** Router 决策按 decision_id 追加阶段；planned 不代表任务已启动。 */
+export interface RouterDecisionPayload {
+  v: 1;
+  decision_id: string;
+  phase: "planned" | "dispatched" | "failed" | "completed" | "blocked" | "cancelled";
+  action: "gate" | "assign" | "spawn" | "redirect" | "error" | "complete" | "continue" | "blocked" | "workflow";
+  trigger: { kind: "message" | "delegation" | "review" | "followup"; reference_id: string };
+  source_conversation_id: string;
+  router_agent_id: string | null;
+  router_conversation_id: string | null;
+  candidates: Array<{ agent_id: string; name: string }>;
+  targets: Array<{ agent_id: string; child_conversation_id: string }>;
+  reason: string;
+  usage: TokenUsage | null;
+  started_at?: string;
+  duration_ms?: number;
+  model_profile_id?: string;
+  model?: string;
+  model_attempts?: Array<{ started_at: string; duration_ms: number; model_profile_id: string | null;
+    model: string; status: string; usage: TokenUsage | null }>;
+  validated_plan?: unknown;
+}
+
+export interface RouterModelCallPayload {
+  v: 1;
+  call_id: string;
+  decision_id: string;
+  phase: "started" | "finished";
+  model_profile_id: string | null;
+  provider: string;
+  model: string;
+  max_tokens: number;
+  temperature: number;
+  started_at: string;
+  duration_ms: number | null;
+  messages: unknown[];
+  output: string | null;
+  status: "running" | "succeeded" | "cancelled" | "failed";
+  usage: TokenUsage | null;
+  error: string | null;
+}
+
+export interface ChatRouterStatePayload { conversation_id: string; active: boolean }
+export interface ChatRouterReportPayload { conversation_id: string; message_id: string }
+export interface ChatRouterFailedPayload { conversation_id: string; message: string }
+
+/** 子任务获准读取父频道来源附件；仅授权事实，不代表已读取或工具执行成功。 */
+export interface RouterAttachmentAccessPayload {
+  v: 1;
+  parent_conversation_id: string;
+  source_message_ids: string[];
+  initial_message_id: string;
+}
+
+export interface RouterRequestSubmittedPayload {
+  v: 1;
+  origin_conversation_id: string;
+  origin_agent_id: string;
+  origin_turn_id: string;
+  origin_tool_use_id: string;
+  channel_conversation_id: string;
+  channel_message_id: string;
+}
 
 // ============================================================================
 // MA-3 跨会话通讯（与后端 harness::event_log 两 payload / commands::inbox_cmd 对齐）
@@ -685,6 +774,17 @@ export interface ChannelCoordinatorPayload {
   action: "elected" | "appointed" | "removed" | "failed-over";
   agent_id?: string | null;
   reason?: string | null;
+}
+
+/** 频道升级事实；历史保留但不自动重放，不代表历史任务已完成。 */
+export interface ChannelRouterMigratedPayload {
+  v: number;
+  from_mode: "legacy";
+  to_mode: "router";
+  migration_version: number;
+  project_id: string | null;
+  last_user_rowid: number;
+  history_policy: "preserve_without_replay";
 }
 
 export interface TurnContextPayload {
@@ -914,8 +1014,8 @@ export interface ToolAuthRequestPayload {
   request_id: string; tool_use_id: string; tool_name: string; file_path: string;
   arguments: string; conversation_id: string; message_id: string; reason: string;
   /** 参与路径及后端最终授权判定；旧负载缺省时仅展示 file_path。 */
-  paths?: Array<{ key: string; path: string; requires_approval: boolean }>;
-  /** 此目录档实际记住的目录（首个未授权路径对应目录），由后端确定。 */
+  paths?: Array<{ key: string; path: string; resolved_path?: string; requires_approval: boolean }>;
+  /** 此目录档实际记住的真实目录；null=无法确定，不提供目录授权，undefined兼容旧负载。 */
   directory_path?: string | null;
   /** 所属外部 server 展示名（2026-09-11 ③）：外部 server 工具带出——审批卡据此
    *  展示「此 Server（本会话）」第三档；内置工具缺省。*/
@@ -1110,6 +1210,7 @@ export interface UserPreferences {
   vision_profile_ids?: string[] | null;
   /** 语义检索引用（ModelProfile Phase 1）：Some=权威；null/undefined=回落 embedding 四键 */
   embedding_profile_id?: string | null;
+  router_model_profile_id?: string | null;
 }
 
 /** 视觉读取配置的一个条目（主模型或降级模型，按序尝试、首个成功即用） */

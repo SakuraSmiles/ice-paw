@@ -25,8 +25,32 @@ const loadError = ref<string | null>(null);
 // 展开编辑的 agent id（null = 全部收起）；isCreating = 新建卡片展开态
 const expandedEditId = ref<string | null>(null);
 const isCreating = ref(false);
+const configReloading = ref(new Set<string>());
+const configReloadErrors = ref(new Map<string, string>());
+let configReloadGeneration = 0;
+
+/** 只刷新后端配置状态；保留卡片实例与 AgentForm 内的编辑草稿。 */
+async function reloadConfig(id: string) {
+  if (configReloading.value.has(id)) return;
+  const generation = ++configReloadGeneration;
+  const startingList = store.list;
+  configReloading.value.add(id);
+  configReloadErrors.value.delete(id);
+  try {
+    const refreshed = await bridge.agents.list();
+    // 较新的重载/保存，以及其它入口更新的列表，均不得被旧读取快照覆盖。
+    if (generation === configReloadGeneration && store.list === startingList) store.list = refreshed;
+  } catch (e) {
+    if (generation === configReloadGeneration && store.list === startingList) {
+      configReloadErrors.value.set(id, stripInvokePrefix(msgOf(e)));
+    }
+  } finally {
+    configReloading.value.delete(id);
+  }
+}
 
 async function loadAgents() {
+  configReloadGeneration += 1;
   loadError.value = null;
   loading.value = true;
   try {
@@ -185,6 +209,7 @@ function aliasDangling(agent: Agent): boolean {
                 <span class="card-model-name">{{ agent.model || "未设模型" }}</span>
               </span>
               <span v-if="!agent.has_api_key" class="card-tag card-tag-warn">未配置 Key</span>
+              <span v-if="agent.config_issue" class="card-tag card-tag-danger" :title="agent.config_issue.message">配置不可用</span>
             </div>
             <ErrorBanner
               v-if="deleteError?.id === agent.id"
@@ -201,7 +226,13 @@ function aliasDangling(agent: Agent): boolean {
 
         <!-- 展开态：编辑表单 + 知识库 -->
         <div v-if="expandedEditId === agent.id" class="expand-panel" @click.stop>
-          <AgentForm :agent="agent" @saved="onSaved" @cancel="onCancel" @delete="onDelete" />
+          <AgentForm
+            :agent="agent"
+            :config-reloading="configReloading.has(agent.id)"
+            :config-reload-error="configReloadErrors.get(agent.id)"
+            @reload-config="reloadConfig(agent.id)"
+            @saved="onSaved" @cancel="onCancel" @delete="onDelete"
+          />
 
           <!-- 知识库（caption 区段，无嵌套框） -->
           <div class="region">
@@ -374,6 +405,7 @@ function aliasDangling(agent: Agent): boolean {
   border-radius: var(--ip-radius-full);
 }
 .card-tag-warn { color: var(--ip-warning-text); background: var(--ip-warning-bg); }
+.card-tag-danger { color: var(--ip-danger-text); background: var(--ip-danger-bg); }
 
 .card-chevron {
   flex-shrink: 0;

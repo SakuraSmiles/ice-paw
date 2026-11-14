@@ -18,9 +18,14 @@ const props = defineProps<{
   /** 来源 agent id（子会话行有；头像取数用，可空走名字兜底） */
   agentId?: string | null;
   agentImage?: string | null;
+  canContinue?: boolean;
+  quoted?: boolean;
 }>();
 
-const emit = defineEmits<{ (e: "open-task"): void }>();
+const emit = defineEmits<{
+  (e: "open-task"): void;
+  (e: "continue-task"): void;
+}>();
 
 const abnormal = computed(() => props.info.body.startsWith(TASK_REPORT_ABNORMAL_PREFIX));
 const done = computed(() => props.info.body.startsWith(TASK_REPORT_DONE_PREFIX));
@@ -37,6 +42,13 @@ const done = computed(() => props.info.body.startsWith(TASK_REPORT_DONE_PREFIX))
       <button class="tr-open" title="打开任务会话（默认轨迹视图）" @click.stop="emit('open-task')">打开任务</button>
     </div>
     <div class="tr-body">{{ info.body }}</div>
+    <button
+      v-if="canContinue"
+      type="button"
+      class="tr-continue"
+      title="将此结果加入输入框引用，补充要求并发送后继续原任务"
+      @click.stop="emit('continue-task')"
+    >{{ quoted ? '已加入输入框引用' : '继续此任务' }}</button>
   </div>
 </template>
 
@@ -66,6 +78,18 @@ const done = computed(() => props.info.body.startsWith(TASK_REPORT_DONE_PREFIX))
   padding: 2px var(--ip-spacing-1_5); border-radius: var(--ip-radius-sm);
 }
 .tr-open:hover { background: var(--ip-primary-soft-bg, rgba(0, 0, 0, 0.05)); }
+.tr-continue {
+  align-self: flex-start;
+  border: 1px solid var(--ip-color-border-default);
+  border-radius: var(--ip-radius-sm);
+  background: var(--ip-color-bg-primary);
+  color: var(--ip-primary-600);
+  font-size: var(--ip-text-caption-size);
+  padding: var(--ip-spacing-1) var(--ip-spacing-2);
+  margin-top: var(--ip-spacing-1);
+  cursor: pointer;
+}
+.tr-continue:hover { background: var(--ip-primary-soft-bg); }
 .tr-body {
   font-size: var(--ip-text-caption-size);
   color: var(--ip-color-text-secondary);

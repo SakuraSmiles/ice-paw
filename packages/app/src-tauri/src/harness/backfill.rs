@@ -116,7 +116,7 @@ struct SessionOutcome {
 /// boot 入口（幂等）：给全部零事件旧会话补合成事件；库内版本落后时把
 /// 纯 backfill 会话一并删旧重写（版本化自愈）。
 ///
-/// 定位与 sweep_interrupted_turns / heal_checksum_drift 同款 boot 自愈：
+/// 定位与 sweep_interrupted_turns / fix_orphan_tool_results 同款 boot 自愈：
 /// 单会话失败仅 warn 跳过，绝不阻断启动。
 pub async fn backfill_legacy_sessions(pool: &SqlitePool) -> BackfillReport {
     // 版本标记：落后于代码版本 → 强制重跑（重写所有可重写的合成行）
@@ -253,7 +253,7 @@ struct TurnState {
 /// 行 → 合成事件（纯函数，便于单测）。行序须为 rowid 升序（`list_all_by_rowid` 即此序）。
 ///
 /// 返回 (事件列表, 首锚点前孤儿行数)。
-fn synthesize_events(rows: &[MessageRow]) -> (Vec<session_event::BackfillEvent>, usize) {
+pub(crate) fn synthesize_events(rows: &[MessageRow]) -> (Vec<session_event::BackfillEvent>, usize) {
     let mut events = Vec::new();
     let mut current_turn: Option<TurnState> = None;
     let mut epoch_rows = 0usize;
@@ -352,6 +352,7 @@ fn synthesize_events(rows: &[MessageRow]) -> (Vec<session_event::BackfillEvent>,
                     token_count: row.token_count.map(i64::from),
                     duration_ms: None,
                     sender: None,
+                    incoming_source: row.incoming_source.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
                     round,
                     continuation: false,
                 },

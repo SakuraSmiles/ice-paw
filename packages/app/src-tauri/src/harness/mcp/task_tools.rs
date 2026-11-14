@@ -296,14 +296,13 @@ impl McpClient for CreateScheduledTaskTool {
 
 /// 目标会话解析（id 精确 → 标题唯一匹配；只认 kind='chat'）。
 async fn resolve_target(pool: &sqlx::SqlitePool, target: &str) -> AppResult<String> {
-    if let Ok(c) = conversation::get_by_id(pool, target).await {
-        if c.kind == "chat" {
-            return Ok(c.id);
-        }
+    match conversation::get_by_id(pool, target).await {
+        Ok(c) if c.kind == "chat" => return Ok(c.id),
+        Ok(_) | Err(AppError::NotFound { .. }) => {}
+        Err(error) => return Err(error),
     }
     let chats = conversation::list_all(pool)
-        .await
-        .unwrap_or_default()
+        .await?
         .into_iter()
         .filter(|c| c.kind == "chat")
         .collect::<Vec<_>>();
@@ -480,13 +479,13 @@ impl McpClient for UpdateScheduledTaskTool {
         })?;
 
         // 目标解析（id 精确 → 名称唯一，重名不猜——delete 同款）
-        let existing = match task::get_by_id(&ctx.pool, &parsed.task).await {
-            Ok(Some(t)) => t,
-            _ => {
+        let task_id = match task::get_by_id(&ctx.pool, &parsed.task).await? {
+            Some(t) => t.id,
+            None => {
                 let tasks = task::list(&ctx.pool).await?;
                 let mut by_name = tasks.iter().filter(|t| t.name == parsed.task);
                 match (by_name.next(), by_name.next()) {
-                    (Some(t), None) => t.clone(),
+                    (Some(t), None) => t.id.clone(),
                     _ => {
                         return Err(AppError::Validation(format!(
                             "找不到任务 '{}' 或名称不唯一——请用 list_scheduled_tasks 查 id 后重试",
@@ -497,7 +496,7 @@ impl McpClient for UpdateScheduledTaskTool {
             }
         };
 
-        // 调度变更（三选一；变了就校验 + 重算 next_run——与命令层同口径）
+        // 仅传用户明确要改的调度；旧计划由事务内重读，普通编辑不重排运行时间。
         let (kind, data) = if parsed.cron.is_some()
             || parsed.daily_time.is_some()
             || parsed.interval_minutes.is_some()
@@ -511,17 +510,11 @@ impl McpClient for UpdateScheduledTaskTool {
                 agent_id: None,
                 deliver_to: None,
             };
-            compose_schedule(&pseudo)?
+            let (kind, data) = compose_schedule(&pseudo)?;
+            (Some(kind), Some(data))
         } else {
-            (
-                existing.schedule_kind.clone(),
-                existing.schedule_data.clone(),
-            )
+            (None, None)
         };
-        let spec = scheduler::parse_spec(&kind, &data)?;
-        let next_run = scheduler::next_run_after(&spec, chrono::Local::now()).ok_or_else(|| {
-            AppError::Validation("一次性任务的时间已在过去——请选择未来时间".into())
-        })?;
 
         if let Some(miss) = parsed.miss_policy.as_deref() {
             if !matches!(miss, "run_once" | "skip") {
@@ -553,14 +546,14 @@ impl McpClient for UpdateScheduledTaskTool {
             None => None,
         };
 
-        task::update(
+        let updated = scheduler::editing::update(
             &ctx.pool,
             &crate::db::models::ScheduledTaskUpdate {
-                id: existing.id.clone(),
+                id: task_id,
                 name: parsed.name.clone(),
                 agent_id: None,
-                schedule_kind: Some(kind),
-                schedule_data: Some(data),
+                schedule_kind: kind,
+                schedule_data: data,
                 prompt: parsed.prompt.clone(),
                 miss_policy: parsed.miss_policy.clone(),
                 deliver_to_conv_id: deliver_upd,
@@ -570,24 +563,6 @@ impl McpClient for UpdateScheduledTaskTool {
             },
         )
         .await?;
-        task::schedule_next(
-            &ctx.pool,
-            &existing.id,
-            Some(
-                &next_run
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string(),
-            ),
-            None,
-        )
-        .await?;
-
-        let updated = task::get_by_id(&ctx.pool, &existing.id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(existing);
         Ok(serde_json::json!({
             "updated": true,
             "id": updated.id,
@@ -599,3 +574,6 @@ impl McpClient for UpdateScheduledTaskTool {
         .to_string())
     }
 }
+
+#[cfg(test)]
+mod tests;

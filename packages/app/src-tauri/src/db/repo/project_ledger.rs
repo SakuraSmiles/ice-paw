@@ -157,7 +157,8 @@ pub async fn list_project_events_tail(
         "SELECT {PROJECT_EVENT_COLS}
            FROM (SELECT e2.id AS page_id
                    FROM session_events e2 JOIN conversations c2 ON c2.id = e2.session_id
-                  WHERE c2.project_id = ? AND e2.id < COALESCE(?, 9223372036854775807)
+                  WHERE c2.project_id = ? AND c2.kind <> 'router'
+                    AND e2.id < COALESCE(?, 9223372036854775807)
                   ORDER BY e2.id DESC
                   LIMIT ?) page
            JOIN session_events e ON e.id = page.page_id
@@ -184,7 +185,7 @@ pub async fn list_project_events_after(
     let rows = sqlx::query_as::<_, ProjectEventRow>(&format!(
         "SELECT {PROJECT_EVENT_COLS}
            FROM session_events e JOIN conversations c ON c.id = e.session_id
-          WHERE c.project_id = ? AND e.id > COALESCE(?, 0)
+          WHERE c.project_id = ? AND c.kind <> 'router' AND e.id > COALESCE(?, 0)
           ORDER BY e.id ASC
           LIMIT ?"
     ))

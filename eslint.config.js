@@ -69,6 +69,7 @@ export default [
         HTMLTextAreaElement: "readonly",
         HTMLButtonElement: "readonly",
         HTMLDivElement: "readonly",
+        HTMLDialogElement: "readonly",
         HTMLAnchorElement: "readonly",
         HTMLFormElement: "readonly",
         HTMLImageElement: "readonly",

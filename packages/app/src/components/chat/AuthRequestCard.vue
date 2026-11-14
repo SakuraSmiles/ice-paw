@@ -36,7 +36,8 @@ const delegationReq = computed(() => {
 });
 const requestPaths = computed(() => toolReq.value?.paths ?? []);
 const hasMultiplePaths = computed(() => requestPaths.value.length > 1);
-const singlePath = computed(() => toolReq.value?.file_path || requestPaths.value[0]?.path || "");
+const showPathDetails = computed(() => hasMultiplePaths.value || requestPaths.value.some((p) => !!p.resolved_path));
+const singlePath = computed(() => requestPaths.value[0]?.path || toolReq.value?.file_path || "");
 const hasPath = computed(() => !!singlePath.value);
 const directoryPath = computed(() => toolReq.value?.directory_path || null);
 
@@ -88,9 +89,12 @@ const SCOPE_OPTIONS: Array<{ value: AuthScope; label: string }> = [
  *  server 可信隐藏此 Server 档（2026-09-11 ③——payload.server_name 带出） */
 const scopeOptions = computed(() => {
   let opts = SCOPE_OPTIONS;
-  if (!hasPath.value) opts = opts.filter((o) => o.value !== "this_dir");
+  if (!hasPath.value || toolReq.value?.directory_path === null) opts = opts.filter((o) => o.value !== "this_dir");
   if (!toolReq.value?.server_name) opts = opts.filter((o) => o.value !== "this_server");
   return opts;
+});
+watch(scopeOptions, (options) => {
+  if (!options.some((o) => o.value === scope.value)) scope.value = "once";
 });
 
 function allow() {
@@ -130,16 +134,22 @@ function deny() {
         <!-- L2 工具授权：路径 + 原因（单行省略，全文走 title）+ server 来源标注
              （外部 server 工具——「此 Server」档信任的对象要让用户看见）+ 参数折叠；
              委派授权：任务摘要 + 全文折叠 -->
-        <div v-if="toolReq && hasMultiplePaths" class="auth-paths" aria-label="参与路径与授权状态">
+        <div v-if="toolReq && showPathDetails" class="auth-paths" aria-label="参与路径与授权状态">
           <div v-for="(p, index) in requestPaths" :key="`${p.key}-${index}`" class="auth-path-row">
             <span class="auth-path-label">{{ pathLabel(p.key) }}</span>
-            <span class="auth-path-value" :title="p.path">{{ p.path }}</span>
+            <span class="auth-path-detail">
+              <span class="auth-path-value" :title="p.path">{{ p.path }}</span>
+              <span v-if="p.resolved_path" class="auth-resolved-path">
+                <span class="auth-path-label">实际位置：</span>
+                <span class="auth-path-value" :title="p.resolved_path">{{ p.resolved_path }}</span>
+              </span>
+            </span>
             <span class="auth-path-status" :class="{ pending: p.requires_approval }">{{ p.requires_approval ? "待授权" : "已授权" }}</span>
           </div>
         </div>
         <div v-if="toolReq" class="auth-line2">
-          <span v-if="hasPath && !hasMultiplePaths" class="auth-path" :title="singlePath">{{ singlePath }}</span>
-          <span v-if="hasPath && !hasMultiplePaths && toolReq.reason" class="auth-dot">·</span>
+          <span v-if="hasPath && !showPathDetails" class="auth-path" :title="singlePath">{{ singlePath }}</span>
+          <span v-if="hasPath && !showPathDetails && toolReq.reason" class="auth-dot">·</span>
           <span v-if="toolReq.reason" class="auth-reason" :title="toolReq.reason">{{ toolReq.reason }}</span>
           <span v-if="toolReq.server_name" class="auth-path" title="此工具来自外部 MCP Server">Server: {{ toolReq.server_name }}</span>
           <details class="auth-args">
@@ -316,6 +326,17 @@ function deny() {
   font-size: var(--ip-text-caption-size);
 }
 .auth-path-label { color: var(--ip-color-text-tertiary); }
+.auth-path-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ip-spacing-1);
+  min-width: 0;
+}
+.auth-resolved-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ip-spacing-1);
+}
 .auth-path-value {
   font-family: var(--ip-font-mono);
   color: var(--ip-color-text-secondary);

@@ -2,7 +2,7 @@
   PanelResizeHandle — 可调面板边缘拖拽把手（UX #2 规范化统一视觉）
 
   隐形热区形态（用户拍板）：默认完全不可见，hover/拖拽时浮现一条 2px 主题色
-  细亮线。双击 = 重置默认宽度。手势/状态一律走 useResizablePanel——本组件
+  细亮线；键盘聚焦时把手与焦点环可见。双击/Enter = 重置默认宽度。手势/状态一律走 useResizablePanel——本组件
   只管视觉与事件转发，不含任何宽度逻辑。
 
   Props:
@@ -13,22 +13,41 @@
   Emits:
   - dragstart(pointerdown)：父级接 useResizablePanel().startDrag
   - reset(dblclick)：父级接 useResizablePanel().reset
+  - resizekey(keydown)：父级接 useResizablePanel().resizeByKeyboard
 -->
 <script setup lang="ts">
 withDefaults(
-  defineProps<{ flow?: "overlay" | "inline"; side?: "left" | "right"; variant?: "line" | "tab" }>(),
+  defineProps<{
+    flow?: "overlay" | "inline";
+    side?: "left" | "right";
+    variant?: "line" | "tab";
+    label: string;
+    min: number;
+    max: number;
+    value: number;
+  }>(),
   { flow: "overlay", side: "right", variant: "line" },
 );
-const emit = defineEmits<{ dragstart: [e: PointerEvent]; reset: [] }>();
+const emit = defineEmits<{ dragstart: [e: PointerEvent]; reset: []; resizekey: [e: KeyboardEvent] }>();
 </script>
 
 <template>
   <div
     class="panel-resize-handle"
     :class="[variant === 'tab' ? 'tab' : flow === 'overlay' ? `overlay-${side}` : 'inline']"
-    title="拖拽调整宽度 · 双击重置"
+    role="separator"
+    tabindex="0"
+    aria-orientation="vertical"
+    :aria-label="label"
+    :aria-valuemin="min"
+    :aria-valuemax="max"
+    :aria-valuenow="value"
+    :aria-valuetext="`${value} 像素`"
+    aria-keyshortcuts="ArrowLeft ArrowRight Home End Enter"
+    title="拖拽或左右键调整宽度 · Home 最窄 · End 最宽 · Enter 或双击重置"
     @pointerdown="emit('dragstart', $event)"
     @dblclick="emit('reset')"
+    @keydown="emit('resizekey', $event)"
   />
 </template>
 
@@ -37,6 +56,11 @@ const emit = defineEmits<{ dragstart: [e: PointerEvent]; reset: [] }>();
   cursor: col-resize;
   z-index: var(--ip-z-badge);
   touch-action: none; /* 拖拽优先于滚动/触摸手势 */
+}
+.panel-resize-handle:focus-visible {
+  outline: var(--ip-spacing-0_5) solid var(--ip-primary-500);
+  outline-offset: var(--ip-spacing-0_5);
+  box-shadow: var(--ip-shadow-focus);
 }
 /* overlay：贴面板边缘悬空（热区横跨边框两侧） */
 .panel-resize-handle.overlay-left,
@@ -73,12 +97,14 @@ const emit = defineEmits<{ dragstart: [e: PointerEvent]; reset: [] }>();
     transform var(--ip-duration-fast) var(--ip-ease-out);
 }
 .panel-resize-handle:hover::after,
+.panel-resize-handle:focus-visible::after,
 .panel-resize-handle:active::after {
   opacity: 0.65;
   transform: translateX(-50%) scaleY(1);
 }
 /* 暗色下提亮一档保可见 */
 [data-theme="dark"] .panel-resize-handle:hover::after,
+[data-theme="dark"] .panel-resize-handle:focus-visible::after,
 [data-theme="dark"] .panel-resize-handle:active::after {
   background: var(--ip-primary-400);
   opacity: 0.8;
@@ -125,17 +151,20 @@ const emit = defineEmits<{ dragstart: [e: PointerEvent]; reset: [] }>();
     height var(--ip-duration-fast) var(--ip-ease-out);
 }
 .panel-resize-handle.tab:hover::after,
+.panel-resize-handle.tab:focus-visible::after,
 .panel-resize-handle.tab:active::after {
   background: var(--ip-primary-600);
   height: 22px;
   opacity: 1;
   transform: translate(-50%, -50%);
 }
-.panel-resize-handle.tab:active {
+.panel-resize-handle.tab:active,
+.panel-resize-handle.tab:focus-visible {
   background: var(--ip-primary-soft-bg, rgba(var(--ip-primary-500-rgb), 0.08));
   border-color: var(--ip-primary-soft-border, rgba(var(--ip-primary-500-rgb), 0.25));
 }
 [data-theme="dark"] .panel-resize-handle.tab:hover::after,
+[data-theme="dark"] .panel-resize-handle.tab:focus-visible::after,
 [data-theme="dark"] .panel-resize-handle.tab:active::after {
   background: var(--ip-primary-400);
 }

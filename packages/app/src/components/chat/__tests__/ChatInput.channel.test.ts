@@ -1,5 +1,5 @@
 // ChatInput.channel.test.ts — 频道 v1 的 @ 点名通路锁定：
-// 候选 = 频道成员（统筹者 owner 标注）、选择 = 文本保留 `@名字 `（无 chip 无
+// 候选 = 频道成员（不保留旧统筹角色标注）、选择 = 文本保留 `@名字 `（无 chip 无
 // reference 块）、send 时 collectMentions 从文本解析 agent_id 列表（与后端
 // parse_agent_mentions 同构：最长前缀 / email 防御 / 重名歧义跳过 / 去重保序）、
 // 归档频道只读（textarea disabled + 发送拦截）。
@@ -58,7 +58,7 @@ describe("ChatInput 频道 @ 点名", () => {
     projects.loaded = true;
   });
 
-  it("候选 = 频道成员（kindText「成员」；统筹者 owner 标注），不出现会话/消息段", async () => {
+  it("候选 = 频道成员，旧 coordinator 角色不再标注统筹者，不出现会话/消息段", async () => {
     const chat = await setup();
     chat.channelView = { channel: null, members: members([{ id: "ag1", name: "写手", role: "coordinator" }, { id: "ag2", name: "审校" }]), coordinator_agent_id: "ag1", coordinator_appointed: false, router_mode: false };
 
@@ -68,7 +68,7 @@ describe("ChatInput 频道 @ 点名", () => {
     const kinds = wrapper.findAll(".at-option-kind").map((n) => n.text());
     expect(kinds.every((s) => s === "成员")).toBe(true); // 频道分支无三段引用
     const owners = wrapper.findAll(".at-option-owner").map((n) => n.text());
-    expect(owners).toContain("统筹者");
+    expect(owners).not.toContain("统筹者");
     const labels = wrapper.findAll(".at-option-label").map((n) => n.text());
     expect(labels).toEqual(["写手", "审校"]);
 
@@ -146,8 +146,8 @@ describe("ChatInput 频道 @ 点名", () => {
 
     const ta = wrapper.find("textarea").element as HTMLTextAreaElement;
     expect(ta.disabled).toBe(true);
-    expect(ta.placeholder).toContain("频道已归档");
-    expect(wrapper.find(".input-hint").text()).toBe("频道已归档");
+    expect(ta.placeholder).toContain("项目协作已归档");
+    expect(wrapper.find(".input-hint").text()).toBe("项目协作已归档");
     expect((wrapper.find(".btn-send").element as HTMLButtonElement).disabled).toBe(true);
     expect((wrapper.find(".btn-at").element as HTMLButtonElement).disabled).toBe(true);
 

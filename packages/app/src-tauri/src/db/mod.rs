@@ -4,7 +4,10 @@
 //! - 提供 `get_pool` 给非 setup 钩子处的代码借用
 
 pub mod agent_config;
+pub mod agent_file;
+pub(crate) mod channel_router_migration;
 pub mod migrate;
+pub mod migration_guard;
 pub mod models;
 pub mod repo;
 pub mod space;
@@ -63,15 +66,10 @@ pub async fn init_pool(app: &AppHandle) -> AppResult<SqlitePool> {
 
     // 5) 跑迁移（V1__init.sql 等）
     // 路径相对 Cargo.toml（src-tauri）
-    // 先自愈 _sqlx_migrations 两类脏数据（都在 run() 前，否则 run() 校验失败直接闪退）：
-    // a) checksum 漂移：历史包曾把未提交的 migration 改动打进包，用户 db 记录的
-    //    checksum 与 commit 正版不一致（schema 不变，仅修字节漂移）
-    // b) 缺席记录：未发布 migration 开发期被删，db 已 apply 过该版本而二进制解析集
-    //    没有 → 清除登记记录（append-only schema 残留惰性无害）
+    // 先验证完整迁移历史：新版库/未知校验差异必须拒绝，不能改写或删除登记。
+    // 已核实的历史兼容例外与正常迁移在同一事务中处理，详见 migration_guard。
     let migrator = sqlx::migrate!("./src/db/migrations");
-    migrate::heal_checksum_drift(&pool, &migrator).await;
-    migrate::heal_dropped_migrations(&pool, &migrator).await;
-    migrator.run(&pool).await?;
+    migration_guard::run(&pool, &migrator).await?;
     // 配置归属迁移须在任何 Agent 读取前完成；失败不能静默降级到 DB 默认值。
     agent_config::migrate_legacy_configs(&pool).await?;
     info!(target: "ice_paw.db", "数据库迁移完成");

@@ -66,6 +66,11 @@ function pathLabel(key: string): string {
   return key === "path" || key === "file_path" ? "路径" : key;
 }
 
+function showPathDetails(payload: ToolAuthRequestPayload): boolean {
+  const paths = payload.paths ?? [];
+  return paths.length > 1 || paths.some((p) => !!p.resolved_path);
+}
+
 /** 后台会话的用户选择跳过（dismissed——agent 收「自行决策并说明」） */
 function dismissAsk(requestId: string) {
   void chat.respondToAsk(requestId, "dismissed");
@@ -99,15 +104,21 @@ function dismissAsk(requestId: string) {
           </div>
           <div v-else class="notice-tool">{{ entry.payload.tool_name }} 请求授权</div>
           <template v-if="!isDelegation(entry.payload)">
-            <div v-if="(entry.payload.paths?.length ?? 0) > 1" class="notice-paths" aria-label="参与路径与授权状态">
+            <div v-if="showPathDetails(entry.payload)" class="notice-paths" aria-label="参与路径与授权状态">
               <div v-for="(p, index) in entry.payload.paths" :key="`${p.key}-${index}`" class="notice-path-row">
                 <span class="notice-path-label">{{ pathLabel(p.key) }}</span>
-                <span class="notice-path-value" :title="p.path">{{ p.path }}</span>
+                <span class="notice-path-detail">
+                  <span class="notice-path-value" :title="p.path">{{ p.path }}</span>
+                  <span v-if="p.resolved_path" class="notice-resolved-path">
+                    <span class="notice-path-label">实际位置：</span>
+                    <span class="notice-path-value" :title="p.resolved_path">{{ p.resolved_path }}</span>
+                  </span>
+                </span>
                 <span class="notice-path-status" :class="{ pending: p.requires_approval }">{{ p.requires_approval ? "待授权" : "已授权" }}</span>
               </div>
             </div>
             <div v-else-if="entry.payload.file_path || entry.payload.paths?.[0]?.path" class="notice-path">
-              {{ entry.payload.file_path || entry.payload.paths?.[0]?.path }}
+              {{ entry.payload.paths?.[0]?.path || entry.payload.file_path }}
             </div>
           </template>
           <div class="notice-hint">点击查看详情 · 跳转会话</div>
@@ -235,6 +246,17 @@ function dismissAsk(requestId: string) {
   font-size: var(--ip-text-caption-size);
 }
 .notice-path-label { color: var(--ip-color-text-tertiary); }
+.notice-path-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ip-spacing-1);
+  min-width: 0;
+}
+.notice-resolved-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ip-spacing-1);
+}
 .notice-path-value {
   font-family: var(--ip-font-mono);
   color: var(--ip-color-text-secondary);

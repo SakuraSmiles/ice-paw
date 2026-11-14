@@ -84,8 +84,10 @@ pub fn run() {
     // 尺寸/位置/最大化写进 config——创建即最终形态，restore 变幂等确认。
     // 手解插件私有 JSON 的四个字段（格式漂移/解析失败静默跳过回退现状）。
     {
-        let state_file = dirs::data_dir()
-            .map(|d| d.join(context.config().identifier.as_str()).join(".window-state.json"));
+        let state_file = dirs::data_dir().map(|d| {
+            d.join(context.config().identifier.as_str())
+                .join(".window-state.json")
+        });
         if let Some(parsed) = state_file.as_deref().and_then(parse_saved_window_state) {
             if let Some(win) = context.config_mut().app.windows.first_mut() {
                 if let Some(w) = parsed.width {
@@ -201,8 +203,6 @@ pub fn run() {
             // MA-3 收件箱（跨会话通讯）
             commands::channel_cmd::ensure_channel,
             commands::channel_cmd::get_channel,
-            commands::channel_cmd::set_channel_coordinator,
-            commands::channel_cmd::reelect_channel_coordinator,
             commands::inbox_cmd::list_inbox,
             commands::inbox_cmd::list_inbox_counts,
             commands::inbox_cmd::set_inbox_policy,
@@ -210,7 +210,8 @@ pub fn run() {
             commands::inbox_cmd::set_conversation_auto_approve,
             commands::worker_cmd::get_worker_profile,
             commands::worker_cmd::promote_worker,
-            commands::channel_cmd::set_channel_router_mode,
+            commands::channel_cmd::get_project_router_config,
+            commands::channel_cmd::set_project_router_model_profile,
             commands::task_cmd::list_scheduled_tasks,
             commands::task_cmd::create_scheduled_task,
             commands::task_cmd::update_scheduled_task,
@@ -256,6 +257,7 @@ pub fn run() {
             commands::log_cmd::get_logs,
             commands::log_cmd::get_data_dir,
             commands::log_cmd::open_data_dir,
+            commands::log_cmd::report_ui_navigation,
             commands::app_cmd::get_app_info,
             commands::app_cmd::open_path,
             commands::provider_cmd::list_providers,
@@ -575,8 +577,8 @@ pub fn run() {
             });
 
             // 3i) 定时任务（0.9.3）：调度主循环（60s tick）+ boot 错过扫尾
-            //     （按任务级 miss_policy 补跑一次/顺延留痕）。全局并发 1 由
-            //     单循环串行天然保证（设计真相源 docs/scheduled-tasks-design.md）。
+            //     （按任务级 miss_policy 补跑一次/顺延留痕）。同一任务跨入口互斥，
+            //     定时扫描循环内串行（设计真相源 docs/scheduled-tasks-design.md）。
             harness::scheduler::spawn_scheduler(handle.clone(), pool.clone());
             harness::scheduler::spawn_boot_sweep(handle.clone(), pool.clone());
 
@@ -763,25 +765,29 @@ pub fn run() {
     // 退出时机缓存清理挂点（prune_boot_check 的 deferred 执行侧）：RunEvent::Exit
     // 时 WebView2 进程已关、缓存文件无锁，判定+rename 都在此刻做（启动路径零阻塞）。
     #[cfg(windows)]
-    let prune_root = std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|la| std::path::PathBuf::from(la).join(&identifier).join("EBWebView"));
-    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), tauri::Error> {
-        let app = builder.build(context)?;
-        #[cfg(windows)]
-        let root_for_exit = prune_root.clone();
-        #[cfg(windows)]
-        app.run(move |_handle, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                if let Some(root) = root_for_exit.as_deref() {
-                    prune_on_exit(root, 2000);
+    let prune_root = std::env::var("LOCALAPPDATA").ok().map(|la| {
+        std::path::PathBuf::from(la)
+            .join(&identifier)
+            .join("EBWebView")
+    });
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<(), tauri::Error> {
+            let app = builder.build(context)?;
+            #[cfg(windows)]
+            let root_for_exit = prune_root.clone();
+            #[cfg(windows)]
+            app.run(move |_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    if let Some(root) = root_for_exit.as_deref() {
+                        prune_on_exit(root, 2000);
+                    }
                 }
-            }
-        });
-        #[cfg(not(windows))]
-        app.run(|_handle, _event| {});
-        Ok(())
-    }));
+            });
+            #[cfg(not(windows))]
+            app.run(|_handle, _event| {});
+            Ok(())
+        },
+    ));
     match run_result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -845,7 +851,10 @@ fn parse_saved_window_state(path: &std::path::Path) -> Option<SavedWindowState> 
         height: f("height"),
         x: f("x"),
         y: f("y"),
-        maximized: main.get("maximized").and_then(|x| x.as_bool()).unwrap_or(false),
+        maximized: main
+            .get("maximized")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
     })
 }
 
@@ -861,7 +870,9 @@ fn fatal_boot_error(identifier: &str, raw: &str) {
         let mut msg = msg;
         if let Err(e) = write_boot_panic_log(identifier, &msg) {
             eprintln!("[ice_paw] 启动错误日志写入失败: {e}\n{msg}");
-            msg.push_str(&format!("\n\n启动错误日志未能保存：{e}。请复制本窗口的技术细节用于排查。"));
+            msg.push_str(&format!(
+                "\n\n启动错误日志未能保存：{e}。请复制本窗口的技术细节用于排查。"
+            ));
         }
         show_fatal_error_dialog(&msg);
     }
@@ -892,7 +903,23 @@ fn boot_error_cause(mut raw: &str) -> &str {
 
 fn boot_error_message(raw: &str) -> String {
     let cause = boot_error_cause(raw);
-    let guidance = if cause.starts_with(db::agent_config::MIGRATION_FAILURE_PREFIX) {
+    let guidance = if cause.starts_with(db::migration_guard::NEWER_DATABASE_PREFIX) {
+        "发生了什么：数据库版本过新，IcePaw 已停止启动。\n\
+         为什么：此数据库已由更新版本升级，当前程序不支持其结构。\n\
+         怎么办：使用最近升级此数据库的对应版本或更新版本；保留现有数据，不要删除或改写迁移记录。"
+    } else if cause.starts_with(db::migration_guard::HISTORY_MISMATCH_PREFIX) {
+        "发生了什么：数据库迁移记录不兼容，IcePaw 已停止启动。\n\
+         为什么：迁移历史或校验值与当前程序不一致，具体原因见下方技术细节。\n\
+         怎么办：保留数据库和现有迁移记录，核对所用应用版本；不要自行改写校验值或删除记录，请提供技术细节和日志排查。"
+    } else if cause.starts_with(db::migration_guard::CHECK_FAILED_PREFIX) {
+        "发生了什么：数据库迁移检查未完成，IcePaw 已停止启动。\n\
+         为什么：无法读取或验证数据库迁移记录，具体原因见下方技术细节。\n\
+         怎么办：按具体错误检查磁盘空间、磁盘连接及数据目录权限，处理后重启；若仍失败，请保留数据和日志用于排查。"
+    } else if cause.starts_with("数据库迁移错误: ") {
+        "发生了什么：数据库迁移执行失败，IcePaw 已停止启动。\n\
+         为什么：执行或提交数据库迁移时发生错误，具体原因见下方技术细节。\n\
+         怎么办：保留数据库和迁移记录，按具体错误检查磁盘及权限；处理后使用当前或更新版本重试，若仍失败，请提供技术细节和日志排查。"
+    } else if cause.starts_with(db::agent_config::MIGRATION_FAILURE_PREFIX) {
         "发生了什么：Agent 配置迁移未完成，IcePaw 已停止启动。\n\
          为什么：配置迁移的文件准备或目录登记失败，具体原因见下方技术细节。\n\
          怎么办：按具体错误检查目录权限、磁盘连接或冲突文件；原配置已保留，处理后重新启动，只会重试未完成的 Agent。"
@@ -918,16 +945,22 @@ fn boot_error_message(raw: &str) -> String {
 fn write_boot_panic_log(identifier: &str, msg: &str) -> std::io::Result<()> {
     use std::io::Write;
 
-    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA 不可用")
-    })?;
+    let local = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA 不可用"))?;
     let dir = std::path::PathBuf::from(local)
         .join(identifier)
         .join("logs");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("ice-paw.boot-panic.log");
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{}\n{msg}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(
+        file,
+        "{}\n{msg}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    )?;
     file.sync_all()
 }
 
@@ -1020,7 +1053,10 @@ fn prune_boot_check(root: &std::path::Path, version: &str) {
         std::thread::spawn(move || {
             for p in stale {
                 if let Err(e) = std::fs::remove_dir_all(&p) {
-                    eprintln!("[ice_paw] WebView2 缓存残留删除失败（{}）: {e}", p.display());
+                    eprintln!(
+                        "[ice_paw] WebView2 缓存残留删除失败（{}）: {e}",
+                        p.display()
+                    );
                 }
             }
         });
@@ -1094,7 +1130,9 @@ fn dir_size_on_disk(dir: &std::path::Path) -> u64 {
     let mut stack = vec![dir.to_path_buf()];
     let mut total: u64 = 0;
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             match e.file_type() {
                 Ok(ft) if ft.is_dir() => stack.push(e.path()),
@@ -1109,6 +1147,71 @@ fn dir_size_on_disk(dir: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn database_guard_boot_errors_preserve_details_and_specific_recovery() {
+        use super::db::migration_guard::{
+            CHECK_FAILED_PREFIX, HISTORY_MISMATCH_PREFIX, NEWER_DATABASE_PREFIX,
+        };
+
+        for (prefix, expected, action) in [
+            (
+                NEWER_DATABASE_PREFIX,
+                "数据库版本过新",
+                "对应版本或更新版本",
+            ),
+            (
+                HISTORY_MISMATCH_PREFIX,
+                "数据库迁移记录不兼容",
+                "不要自行改写校验值或删除记录",
+            ),
+            (
+                CHECK_FAILED_PREFIX,
+                "数据库迁移检查未完成",
+                "磁盘空间、磁盘连接及数据目录权限",
+            ),
+        ] {
+            let detail = format!("{prefix}D:/WebView2/ice-paw.db: migration 72");
+            let validation = super::error::AppError::Validation(detail.clone()).to_string();
+            for raw in [
+                detail,
+                validation.clone(),
+                format!("应用构建失败: error encountered during setup hook: {validation}"),
+                format!("Failed to setup app: error encountered during setup hook: {validation}"),
+            ] {
+                let msg = super::boot_error_message(&raw);
+                let (guidance, technical) = msg.split_once("\n\n技术细节：\n").unwrap();
+                assert!(guidance.contains(expected), "{guidance}");
+                assert!(guidance.contains(action), "{guidance}");
+                assert!(guidance.contains("停止启动"));
+                assert!(!guidance.contains("WebView2"));
+                assert_eq!(technical, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn database_migration_execution_failure_keeps_recovery_guidance_neutral() {
+        let failure = super::error::AppError::Migrate(sqlx::migrate::MigrateError::Execute(
+            sqlx::Error::Protocol("disk full".into()),
+        ))
+        .to_string();
+        for raw in [
+            failure.clone(),
+            format!("应用构建失败: error encountered during setup hook: {failure}"),
+        ] {
+            let msg = super::boot_error_message(&raw);
+            let (guidance, technical) = msg.split_once("\n\n技术细节：\n").unwrap();
+            assert!(guidance.contains("数据库迁移执行失败"));
+            assert!(guidance.contains("执行或提交数据库迁移时发生错误"));
+            assert!(!guidance.contains("部分迁移可能已完成"));
+            assert!(guidance.contains("保留数据库和迁移记录"));
+            assert!(guidance.contains("当前或更新版本重试"));
+            assert!(!guidance.contains("未修改"));
+            assert!(!guidance.contains("零写入"));
+            assert_eq!(technical, raw);
+        }
+    }
+
+    #[test]
     fn migration_boot_error_preserves_reason_without_webview_misattribution() {
         let detail = format!(
             "{}Agent a1：D:/WebView2/agents/a1/agent.yaml 已存在且与旧配置不同",
@@ -1117,7 +1220,9 @@ mod tests {
         for raw in [
             detail.clone(),
             format!("应用构建失败: error encountered during setup hook: 参数校验失败: {detail}"),
-            format!("Failed to setup app: error encountered during setup hook: 参数校验失败: {detail}"),
+            format!(
+                "Failed to setup app: error encountered during setup hook: 参数校验失败: {detail}"
+            ),
         ] {
             let msg = super::boot_error_message(&raw);
             let (guidance, technical) = msg.split_once("\n\n技术细节：\n").unwrap();
@@ -1134,6 +1239,10 @@ mod tests {
             "Failed to setup app: IO error: D:/WebView2/config permission denied",
             "runtime error: failed to create webview: IO error: permission denied",
             "IO error: D:/Agent 配置迁移未完成：/data.db access denied",
+            "IO error: D:/数据库版本过新：/data.db access denied",
+            "IO error: D:/数据库迁移记录不兼容：/data.db access denied",
+            "IO error: D:/数据库迁移检查失败：/data.db access denied",
+            "IO error: D:/数据库迁移错误: /data.db access denied",
             "unknown panic payload",
         ] {
             let msg = super::boot_error_message(raw);
@@ -1188,24 +1297,36 @@ mod tests {
 
         // 1) 启动：版本变化 → 只登记（pending + marker），缓存零动作
         super::prune_boot_check(&webview, "1.0.0");
-        assert!(profile.join("Cache/Cache_Data/f_000001").exists(), "启动路径不得动缓存");
+        assert!(
+            profile.join("Cache/Cache_Data/f_000001").exists(),
+            "启动路径不得动缓存"
+        );
         assert!(pending.exists(), "版本变化须登记 pending");
         assert_eq!(fs::read_to_string(&marker).unwrap(), "1.0.0");
 
         // 2) 退出（未超阈：一级子项少）→ 保留热启动 + pending 消费
         super::prune_on_exit(&webview, usize::MAX);
-        assert!(profile.join("Cache/Cache_Data/f_000001").exists(), "未超阈不得清（热启动）");
+        assert!(
+            profile.join("Cache/Cache_Data/f_000001").exists(),
+            "未超阈不得清（热启动）"
+        );
         assert!(profile.join("Cookies").exists(), "用户数据不得被清");
         assert!(!pending.exists(), "退出后 pending 须消费");
 
         // 3) 退出无 pending → no-op（缓存条目保留）
         super::prune_on_exit(&webview, 1);
-        assert!(profile.join("Cache/Cache_Data/f_000001").exists(), "无 pending 不得动");
+        assert!(
+            profile.join("Cache/Cache_Data/f_000001").exists(),
+            "无 pending 不得动"
+        );
 
         // 4) 再登记 + 退出超阈但字节未超（hint=1 触发精算，内容 < 256MB）→ 保留
         super::prune_boot_check(&webview, "2.0.0");
         super::prune_on_exit(&webview, 1);
-        assert!(profile.join("Cache/Cache_Data/f_000001").exists(), "字节未超 256MB 不得清");
+        assert!(
+            profile.join("Cache/Cache_Data/f_000001").exists(),
+            "字节未超 256MB 不得清"
+        );
 
         // 5) 超阈且超字节（稀疏文件：逻辑大小 257MB，零盘占用）→ rename 让位
         fs::write(profile.join("Cache/Cache_Data/f_000002"), b"").unwrap();
@@ -1221,7 +1342,8 @@ mod tests {
         assert!(!profile.join("Code Cache").exists());
         assert!(profile.join("Cookies").exists(), "用户数据不得被清");
         // 让位出的 .old-* 目录在场（删除由下次启动的后台收编线程负责）
-        let olds = fs::read_dir(&profile).unwrap()
+        let olds = fs::read_dir(&profile)
+            .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".old-"))
             .count();

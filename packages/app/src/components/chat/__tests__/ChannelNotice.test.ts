@@ -26,7 +26,7 @@ function ev(kind: SessionEvent["kind"], payload: unknown): SessionEvent {
     turn_id: null, message_id: null,
     payload: payload as never,
     created_at: "2026-09-10T10:00:00Z",
-  };
+  } as SessionEvent;
 }
 
 function mountNotice(event: SessionEvent) {

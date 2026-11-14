@@ -5,9 +5,12 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { mount, flushPromises } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { bridge } from "../../api/bridge";
 import ProjectOverview from "../project/ProjectOverview.vue";
 import { useProjectStore } from "../../stores/project";
-import type { Project, ProjectTask } from "../../types";
+import { useAgentStore } from "../../stores/agent";
+import type { Agent, Project, ProjectTask } from "../../types";
 
 const mockInvoke = vi.mocked(invoke);
 const push = vi.fn();
@@ -50,18 +53,18 @@ function task(overrides: Partial<ProjectTask>): ProjectTask {
   };
 }
 
-function mockBackend(tasks: ProjectTask[] = [], overview = OVERVIEW_OUT) {
+function mockBackend(tasks: ProjectTask[] = [], overview = OVERVIEW_OUT, agents: Partial<Agent>[] = [
+  { id: "a1", name: "前端专家", model: "glm-5.2" },
+  { id: "a2", name: "测试专家", model: "minimax-m3" },
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `x${i}`, name: `成员${i}`, model: "m-x",
+  })),
+]) {
   mockInvoke.mockImplementation((async (cmd: string) => {
     switch (cmd) {
       case "get_project_overview": return overview;
-      case "list_project_tasks": return tasks;
-      case "list_agents": return [
-        { id: "a1", name: "前端专家", model: "glm-5.2" },
-        { id: "a2", name: "测试专家", model: "minimax-m3" },
-        ...Array.from({ length: 6 }, (_, i) => ({
-          id: `x${i}`, name: `成员${i}`, model: "m-x",
-        })),
-      ];
+      case "list_project_tasks": return [...tasks];
+      case "list_agents": return agents;
       default: return undefined;
     }
   }) as never);
@@ -80,6 +83,7 @@ describe("ProjectOverview 概览 tab（二轮重设计）", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     mockInvoke.mockReset();
+    vi.mocked(listen).mockClear();
     push.mockReset();
     mockBackend();
   });
@@ -116,6 +120,80 @@ describe("ProjectOverview 概览 tab（二轮重设计）", () => {
     const w = await mountOverview();
     await w.find(".stat-card-click").trigger("click");
     expect(push).toHaveBeenCalledWith("/projects/p1/settings");
+  });
+
+  it("已缓存 Agent 列表时，新 Router 和工作者的任务身份会补拉并正确显示", async () => {
+    const agent = useAgentStore();
+    agent.list = [{ id: "a1", name: "前端专家" } as Agent];
+    agent.loaded = true;
+    mockBackend([
+      task({ conv_id: "new-1", executor_agent_id: "worker", initiator_agent_id: "router" }),
+      task({ conv_id: "new-2", executor_agent_id: "worker", initiator_agent_id: "router" }),
+    ], OVERVIEW_OUT, [
+      { id: "a1", name: "前端专家" },
+      { id: "router", name: "项目 Router", agent_kind: "router" },
+      { id: "worker", name: "临时审阅员", agent_kind: "ephemeral" },
+    ]);
+    const w = await mountOverview();
+    expect(w.find(".task-row").text()).toContain("项目 Router 发起");
+    expect(w.find(".task-row").text()).toContain("临时审阅员");
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_agents")).toHaveLength(1);
+    expect(agent.visibleAgents.map((a) => a.id)).toEqual(["a1"]);
+    w.unmount();
+  });
+
+  it("任务引用已删除身份时补拉一次，不因列表刷新反复请求", async () => {
+    const agent = useAgentStore();
+    agent.list = [{ id: "a1", name: "前端专家" } as Agent];
+    agent.loaded = true;
+    mockBackend([task({ initiator_agent_id: "deleted-router" })]);
+    const w = await mountOverview();
+    expect(w.find(".row-initiator").text()).toContain("未知");
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_agents")).toHaveLength(1);
+    await agent.load(true);
+    await flushPromises();
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_agents")).toHaveLength(2);
+    w.unmount();
+  });
+
+  it("任务身份已经缓存时不额外读取 Agent 列表", async () => {
+    const agent = useAgentStore();
+    agent.list = [{ id: "a1", name: "前端专家" } as Agent];
+    agent.loaded = true;
+    mockBackend([task({ initiator_agent_id: "a1" })]);
+    const w = await mountOverview();
+    expect(w.find(".row-initiator").text()).toContain("前端专家");
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_agents")).toHaveLength(0);
+    w.unmount();
+  });
+
+  it("身份补拉临时失败不自旋，后续任务刷新可以恢复 Router 名称", async () => {
+    const agent = useAgentStore();
+    agent.list = [{ id: "a1", name: "前端专家" } as Agent];
+    agent.loaded = true;
+    mockBackend([task({ initiator_agent_id: "router" })]);
+    const fetchAgents = vi.spyOn(bridge.agents, "list")
+      .mockRejectedValueOnce(new Error("temporary IPC failure"))
+      .mockResolvedValue([
+        { id: "a1", name: "前端专家" } as Agent,
+        { id: "router", name: "项目 Router", agent_kind: "router" } as Agent,
+      ]);
+    vi.useFakeTimers();
+    const w = await mountOverview();
+    try {
+      expect(w.find(".row-initiator").text()).toContain("未知");
+      expect(fetchAgents).toHaveBeenCalledTimes(1);
+      const onDelegation = vi.mocked(listen).mock.calls.find(([name]) => name === "chat:delegation-started")![1];
+      onDelegation({ event: "chat:delegation-started", id: 1, payload: {} });
+      await vi.advanceTimersByTimeAsync(300);
+      await flushPromises();
+      expect(fetchAgents).toHaveBeenCalledTimes(2);
+      expect(w.find(".row-initiator").text()).toContain("项目 Router 发起");
+    } finally {
+      w.unmount();
+      vi.useRealTimers();
+      fetchAgents.mockRestore();
+    }
   });
 
   it("会话入口区已撤：无会话行/查看全部按钮", async () => {
