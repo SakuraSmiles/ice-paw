@@ -215,6 +215,7 @@ impl Fixture {
             &self.whitelist,
             &completed,
             &self.ctx,
+            false,
             &self.assistant_id,
             &EventCtx::new(&self.ctx.conv_id, "auth-turn", &self.ctx.agent_id),
             cancel,

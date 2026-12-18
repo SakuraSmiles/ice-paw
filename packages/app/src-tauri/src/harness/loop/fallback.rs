@@ -13,13 +13,19 @@
 use std::sync::Arc;
 
 use crate::error::LlmErrorKind;
-use crate::harness::event_log::{log_model_switch, EventCtx, ModelSwitchPayload};
-use crate::infra::protocol::{ChatModelSwitchedPayload, LlmProvider};
+use crate::harness::attachments::is_modality_hint;
+use crate::harness::event_log::{
+    log_modal_adapted, log_model_switch, EventCtx, ModalAdaptedPayload, ModelSwitchPayload,
+};
+use crate::infra::protocol::{
+    ChatModelSwitchedPayload, ChatProcessingPayload, ContentBlock, LlmProvider,
+};
 
 use super::context::LoopContext;
 
-/// resolver 解析出的完整档位：可直接换入 `LoopContext` 的五个运行时字段值
+/// resolver 解析出的完整档位：可直接换入 `LoopContext` 的运行时字段值
 /// （provider 适配器恒重建——构造成本可忽略，免同/跨协议分叉）。
+/// 换入统一走 [`apply_model_tier`]——模型字段与档位视觉能力一起换。
 pub(crate) struct ResolvedModel {
     pub profile_id: String,
     /// 档位别名（用户起的名，如「智谱主力」）——换档事件/toast 展示用
@@ -30,6 +36,10 @@ pub(crate) struct ResolvedModel {
     /// 输出上限：`effective_output_cap`（agent.max_tokens 与模型策展表取 max）
     /// 在换档后按新 provider/model 重算——策展值随模型不同。
     pub max_tokens: i32,
+    /// 该档位的**有效视觉能力**：agent 显式开关为开，或档位自己的 provider/model
+    /// 命中模型表（与回合起点同一公式）。视觉判定随档位走——主档有视觉、降级档
+    /// 没有是常见配置，换档后必须按新档位重判，否则原图发给无视觉模型被拒。
+    pub eff_vision: bool,
 }
 
 /// 降级链档位解析器。
@@ -209,10 +219,16 @@ pub(crate) fn parse_fallback_ids(raw: Option<&str>) -> Vec<String> {
 /// 单轮输出上限公式（从 session_runner 抽出共用）：agent.max_tokens 与模型
 /// 策展表取 max（只抬不降），策展缺档兜底 16384。
 ///
-/// 换档后模型变了，策展值可能不同——resolver 用它按新 (provider, model) 重算。
-pub(crate) fn effective_output_cap(agent_max_tokens: i32, provider: &str, model: &str) -> i32 {
+/// 换档后模型变了，策展值可能不同——resolver 按新档位的 (provider, model, 配置) 重算。
+/// 能力读取一律经 `capabilities` 单一入口（`profile_id` 指明是哪个模型配置）。
+pub(crate) fn effective_output_cap(
+    agent_max_tokens: i32,
+    provider: &str,
+    model: &str,
+    profile_id: Option<&str>,
+) -> i32 {
     agent_max_tokens.max(
-        crate::harness::provider::default_max_output_tokens(provider, model).unwrap_or(16_384)
+        crate::harness::capabilities::max_output(provider, model, profile_id).unwrap_or(16_384)
             as i32,
     )
 }
@@ -241,9 +257,109 @@ pub(crate) fn fallback_trigger(kind: LlmErrorKind) -> Option<&'static str> {
     }
 }
 
+/// 把一个已解析档位换入回合上下文（三个换档点共用）：模型五字段 + 档位视觉能力。
+///
+/// 返回 true = 视觉能力由有变无。调用方在发完换档事件 / toast **之后**再调
+/// [`prime_non_vision_user_view`]——代读可能耗时，不该拖住对用户的换档告知。
+pub(crate) fn apply_model_tier(ctx: &mut LoopContext, tier: &ResolvedModel) -> bool {
+    let had_vision = ctx.eff_vision;
+    ctx.provider = tier.provider.clone();
+    ctx.api_key = tier.api_key.clone();
+    ctx.model = Some(tier.model.clone());
+    ctx.asst_model = Some(tier.model.clone());
+    ctx.max_tokens = tier.max_tokens;
+    ctx.eff_vision = tier.eff_vision;
+    had_vision && !tier.eff_vision
+}
+
+/// 档位由「有视觉」切到「无视觉」时，为本回合用户消息算一份无视觉视图：原图改走
+/// 平台视觉链代读，读不了的给诚实提示——与回合起点 `ModalCapabilityStage` 对非视觉
+/// agent 的处理同规则（当前消息代读；其余消息由请求出口剥成标记，见 `vision_view`）。
+///
+/// 只写缓存、不动 `messages`：缓冲区里的原图留给回探切回的视觉档位。同一回合只算
+/// 一次，反复换档不重复代读。代读文本是模型真实消费的内容，落 `modal_adapted` 事件
+/// （stage=`fallback_switch`）。本回合用户消息无图时零开销。
+async fn prime_non_vision_user_view(ctx: &mut LoopContext) {
+    if ctx.non_vision_user_blocks.is_some() {
+        return;
+    }
+    let Some(idx) = ctx.turn_user_idx else {
+        return;
+    };
+    let Some(msg) = ctx.messages.get(idx) else {
+        return;
+    };
+    if !msg.content.iter().any(ContentBlock::is_image) {
+        return;
+    }
+    // 视觉元提示（「你已直接收到 N 张图」）对无视觉档位是错的——不进视图
+    let source: Vec<ContentBlock> = msg
+        .content
+        .iter()
+        .filter(|b| !is_modality_hint(b))
+        .cloned()
+        .collect();
+
+    // chat:processing 心跳（stage=ocr，与 ModalCapabilityStage 同词表）：多图串行
+    // 代读可能超过前端 60s 静默窗，逐图回报撑住它。
+    let emitter = ctx.emitter.clone();
+    let conv_id = ctx.conv_id.clone();
+    let on_progress = move |done: u32, total: u32| {
+        super::emitter::emit_ser(
+            emitter.as_ref(),
+            "chat:processing",
+            &ChatProcessingPayload {
+                conversation_id: conv_id.clone(),
+                stage: "ocr",
+                message: format!("正在识别图片 {done}/{total}"),
+                progress: Some((done, total)),
+            },
+        );
+    };
+
+    let candidates =
+        crate::harness::modal::gather_vision_candidates(ctx.tool_app.as_ref(), &ctx.pool).await;
+    let outcome = crate::harness::modal::adapt_blocks_for_vision(
+        &source,
+        false,
+        &candidates,
+        Some(&on_progress),
+        Some(&ctx.pool),
+    )
+    .await;
+    tracing::info!(
+        target: "ice_paw.fallback",
+        conv = %ctx.conv_id,
+        images = source.iter().filter(|b| b.is_image()).count(),
+        ocr_replaced = outcome.ocr_replaced,
+        dropped = outcome.dropped,
+        "换到无视觉档位：本回合用户消息的图片已改走平台视觉链（代读 / 诚实提示）"
+    );
+    if outcome.changed() {
+        let ev = EventCtx::new(&ctx.conv_id, &ctx.user_msg_id, &ctx.agent_id)
+            .with_sender_name(ctx.sender_agent_name.clone());
+        log_modal_adapted(
+            &ctx.pool,
+            &ev,
+            &ModalAdaptedPayload {
+                v: 1,
+                stage: "fallback_switch".into(),
+                mode: if outcome.ocr_replaced > 0 {
+                    "ocr_substitute".into()
+                } else {
+                    "strip_with_hint".into()
+                },
+                items: outcome.items.clone(),
+            },
+        )
+        .await;
+    }
+    ctx.non_vision_user_blocks = Some(outcome.blocks);
+}
+
 /// 换档编排（三拦截点共用）：健康记录失败档 → 按链逐档 resolve（Err 跳档）→
-/// 成功即 swap `LoopContext` 五字段 + 落 `model_switch` 事件 + emit
-/// `chat:model-switched`。
+/// 成功即换入档位运行时字段（模型五字段 + 视觉能力，[`apply_model_tier`]）+ 落
+/// `model_switch` 事件 + emit `chat:model-switched`。
 ///
 /// 返回 false = 无链/链尽/全部跳档（调用方走原终态路径：emit_round_error 或
 /// RetryExhausted）。空链（legacy）在第一步 `has_next` 即返回，行为零变化。
@@ -292,7 +408,7 @@ pub(crate) async fn try_switch_model(
                 let to_alias = resolved.alias.clone();
                 let to_model = resolved.model.clone();
                 let to_profile_id = resolved.profile_id.clone();
-                // 换出档完整快照（回探回退目标）：五字段此刻还是换出档的值
+                // 换出档完整快照（回探回退目标）：运行时字段此刻还是换出档的值
                 let from_tier = ResolvedModel {
                     profile_id: from_profile_id.clone().unwrap_or_default(),
                     alias: String::new(),
@@ -300,16 +416,14 @@ pub(crate) async fn try_switch_model(
                     api_key: ctx.api_key.clone(),
                     model: from_model.clone(),
                     max_tokens: ctx.max_tokens,
+                    eff_vision: ctx.eff_vision,
                 };
 
-                // swap 五字段（决策 8）：asst_model 跟随新档位 model——会话级
-                // model_override 是针对原模型的意图，跨档失效；预算 cap 不重置
-                //（用户侧开销连续计量）。
-                ctx.provider = resolved.provider;
-                ctx.api_key = resolved.api_key;
-                ctx.model = Some(resolved.model);
-                ctx.asst_model = Some(to_model.clone());
-                ctx.max_tokens = resolved.max_tokens;
+                // swap（决策 8）：asst_model 跟随新档位 model——会话级 model_override
+                // 是针对原模型的意图，跨档失效；预算 cap 不重置（用户侧开销连续计量）。
+                // 档位视觉能力一并换入（2026-12-18：此前不在换档字段里，换到无视觉
+                // 档位后原图仍被发给它）。
+                let lost_vision = apply_model_tier(ctx, &resolved);
                 ctx.fallback.active_profile_id = Some(to_profile_id.clone());
                 ctx.fallback.cursor += 1;
 
@@ -354,6 +468,10 @@ pub(crate) async fn try_switch_model(
                         reason: trigger.to_string(),
                     },
                 );
+                // 视觉由有变无：换档告知发出之后，再为本回合用户消息准备代读视图
+                if lost_vision {
+                    prime_non_vision_user_view(ctx).await;
+                }
                 return true;
             }
         }
@@ -457,7 +575,7 @@ pub(crate) async fn maybe_start_probe(ctx: &mut LoopContext) {
         .await
     {
         Ok(primary) => {
-            // 当前档完整快照 = 回退目标（五字段此刻是换出档的值）
+            // 当前档完整快照 = 回退目标（运行时字段此刻是换出档的值）
             let last_good = ResolvedModel {
                 profile_id: ctx.fallback.active_profile_id.clone().unwrap_or_default(),
                 alias: String::new(),
@@ -465,17 +583,14 @@ pub(crate) async fn maybe_start_probe(ctx: &mut LoopContext) {
                 api_key: ctx.api_key.clone(),
                 model: ctx.model.clone().unwrap_or_default(),
                 max_tokens: ctx.max_tokens,
+                eff_vision: ctx.eff_vision,
             };
             let restore_cursor = ctx.fallback.cursor;
             let to_model = primary.model.clone();
             let to_profile_id = primary.profile_id.clone();
 
-            ctx.provider = primary.provider.clone();
-            ctx.api_key = primary.api_key.clone();
-            ctx.model = Some(primary.model.clone());
-            ctx.asst_model = Some(primary.model.clone());
-            ctx.max_tokens = primary.max_tokens;
-            ctx.fallback.active_profile_id = Some(primary.profile_id.clone());
+            let lost_vision = apply_model_tier(ctx, &primary);
+            ctx.fallback.active_profile_id = Some(to_profile_id.clone());
             // cursor 归零：回探若失败走链重换，从链头重新起跑（对齐回合起跑语义）
             ctx.fallback.cursor = 0;
 
@@ -490,6 +605,10 @@ pub(crate) async fn maybe_start_probe(ctx: &mut LoopContext) {
             tracing::info!(target: "ice_paw.fallback",
                 conv = %ctx.conv_id,
                 "冷却期满，回探主档 {to_profile_id}（{to_model}）——成功即切回，失败还原");
+            // 主档无视觉而当前档有（少见配置）：切回后同样要为用户消息备好视图
+            if lost_vision {
+                prime_non_vision_user_view(ctx).await;
+            }
         }
         Err(e) => {
             if let Some(p) = ctx.fallback.probe.as_mut() {
@@ -508,7 +627,9 @@ pub(crate) async fn maybe_start_probe(ctx: &mut LoopContext) {
 /// 可恢复类 ×2 增长到 cap；不可恢复类 `next_at = None`（本回合不再回探）。
 /// 回退目标缺失（防御）= 仅结束回探态，保持当前档（走原终态语义）。
 /// 返回 true = 已还原可继续本轮（调用方 continue）；false = 无法还原。
-pub(crate) fn abort_probe(
+///
+/// async（2026-12-18）：还原到无视觉档位时可能要为本回合用户消息准备代读视图。
+pub(crate) async fn abort_probe(
     ctx: &mut LoopContext,
     retry_state: &mut crate::harness::retry::RetryState,
     error_text: &str,
@@ -526,13 +647,10 @@ pub(crate) fn abort_probe(
         .as_ref()
         .map(|lg| lg.model.clone())
         .unwrap_or_default();
-    // 还原五字段 + cursor
+    // 还原运行时字段 + cursor
+    let mut lost_vision = false;
     if let Some(lg) = probe.last_good.take() {
-        ctx.provider = lg.provider;
-        ctx.api_key = lg.api_key;
-        ctx.model = Some(lg.model.clone());
-        ctx.asst_model = Some(lg.model);
-        ctx.max_tokens = lg.max_tokens;
+        lost_vision = apply_model_tier(ctx, &lg);
         ctx.fallback.active_profile_id = Some(lg.profile_id);
         ctx.fallback.cursor = probe.restore_cursor;
     }
@@ -555,6 +673,11 @@ pub(crate) fn abort_probe(
         conv = %ctx.conv_id,
         kind = ?kind,
         "回探主档失败，还原 {restored_model}；下次回探冷却已推进");
+    // 回探的主档有视觉、还原到的档位没有：还原后用户消息要有无视觉视图
+    //（通常首次换出时已算过，这里命中缓存直接返回）
+    if lost_vision {
+        prime_non_vision_user_view(ctx).await;
+    }
     true
 }
 
@@ -690,10 +813,16 @@ mod tests {
     #[test]
     fn output_cap_takes_max_of_agent_and_curated() {
         // agent 值更高（策展缺档兜底 16384）→ 保持 agent 值（只抬不降）
-        assert_eq!(effective_output_cap(32_000, "totally-unknown", "m"), 32_000);
+        assert_eq!(
+            effective_output_cap(32_000, "totally-unknown", "m", None),
+            32_000
+        );
         // 策展值更高 → 抬到策展（断言只抬不降的语义，不锁具体策展值——表会演进）
-        assert!(effective_output_cap(1_000, "glm", "glm-5.3") > 1_000);
-        assert_eq!(effective_output_cap(1_000, "totally-unknown", "m"), 16_384);
+        assert!(effective_output_cap(1_000, "glm", "glm-5.3", None) > 1_000);
+        assert_eq!(
+            effective_output_cap(1_000, "totally-unknown", "m", None),
+            16_384
+        );
     }
 
     /// 回探冷却表：quota 短冷却快回（GLM 1113 的套餐窗口/并发多为分钟级自愈）；

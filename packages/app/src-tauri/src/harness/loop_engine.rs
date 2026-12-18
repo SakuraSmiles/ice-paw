@@ -910,6 +910,9 @@ async fn stream_loop_inner(
             &ctx.whitelist,
             &completed_calls,
             &tool_ctx,
+            // 门② 的视觉判定取**当前档位**（随降级链换档更新），不再让 tool_executor
+            // 按 agent 行的主模型自查——换到无视觉档位后它仍会注入原图
+            ctx.eff_vision,
             &current_asst_msg_id,
             &ev,
             &ctx.cancel,
@@ -1120,7 +1123,9 @@ async fn stream_loop_inner(
         // 视图前按 eff_vision 剥离：非视觉不向下轮请求塞图（代读文本已在
         // ToolResult content，模型语义不丢）；跨回合历史回灌由
         // ModalCapabilityStage 同规则治理（入口③）。
-        let llm_tool_blocks: Vec<ContentBlock> = if ctx.config.eff_vision {
+        // 读的是**当前档位**的判定（`ctx.eff_vision`，随降级链换档更新），不是回合
+        // 起点按主模型算的常量——换到无视觉档位后新到的图同样要剥。
+        let llm_tool_blocks: Vec<ContentBlock> = if ctx.eff_vision {
             tool_result_blocks
         } else {
             tool_result_blocks

@@ -14,7 +14,7 @@ use crate::harness::budget::LoopBudget;
 use crate::harness::chat_state::CancellationToken;
 use crate::harness::mcp::McpRegistry;
 use crate::harness::tool_executor::ToolAuthRegistry;
-use crate::infra::protocol::{ChatMessage, LlmProvider};
+use crate::infra::protocol::{ChatMessage, ContentBlock, LlmProvider};
 
 /// `stream_loop` 的输入配置封装。
 ///
@@ -42,9 +42,6 @@ pub(crate) struct LoopConfig {
     pub user_msg_id: String,
     /// RAG: 当前 Agent ID（透传给 ToolContext）
     pub agent_id: String,
-    /// agent 有效视觉能力（2026-10-26：工具返图落库/LLM 分家——Image 块恒落库
-    /// 供前端展示，阶段 G 推进 ctx.messages 前非视觉按此剥离，勿向下轮请求塞图）。
-    pub eff_vision: bool,
     /// 频道 v1：执行成员名字快照（C10 双轨 sender 事件侧——loop_engine 构造
     /// EventCtx 时 `.with_sender_name` 注入，进 assistant_message payload.sender；
     /// 1v1 回合 None = 隐含会话 agent，零标注）。
@@ -95,7 +92,7 @@ pub(crate) struct LoopConfig {
     pub context_anatomy: crate::harness::r#loop::turn_cost::ContextAnatomyInput,
 }
 
-/// 运行时模型档位（B2-S1 拆出）：provider 适配器 + 凭据 + 模型名 + 输出上限。
+/// 运行时模型档位（B2-S1 拆出）：provider 适配器 + 凭据 + 模型名 + 输出上限 + 视觉能力。
 ///
 /// 一轮对话内**可变**——降级链（B2-S3）失败换档时整体替换——故不进不可变的
 /// [`LoopConfig`]，而是经 [`LoopContext::new`] 解构平铺为 LoopContext 自有字段
@@ -106,6 +103,11 @@ pub(crate) struct RuntimeModel {
     pub model: Option<String>,
     pub asst_model: Option<String>,
     pub max_tokens: i32,
+    /// 当前档位的有效视觉能力（2026-10-26 工具返图落库/LLM 分家：Image 块恒落库供
+    /// 前端展示，发给模型前非视觉要剥离）。**随档位变**（2026-12-18：此前它是
+    /// `LoopConfig` 上的回合常量，降级链换到无视觉档位后不跟随，原图照样发给
+    /// 无视觉模型）——与模型字段同进退，阶段 G 剥离 / 门② 注入 / 请求视图都读它。
+    pub eff_vision: bool,
 }
 
 /// 对话循环上下文：不可变配置 + 可变运行时件 + 可变消息缓冲。
@@ -123,6 +125,18 @@ pub(crate) struct LoopContext {
     pub model: Option<String>,
     pub asst_model: Option<String>,
     pub max_tokens: i32,
+    /// 当前档位的有效视觉能力——降级链换档 / 回探时随档位更新
+    /// （[`super::fallback::apply_model_tier`] 单点换入）。
+    pub eff_vision: bool,
+    /// 本回合用户消息在 `messages` 里的下标（FinalAssembleStage 把它拼在末尾，此后
+    /// 缓冲区只追加不插入）。无视觉档位的请求视图据此认出「当前消息」——与回合
+    /// 起点的 ModalCapabilityStage 同规则：当前消息的图代读，其余剥成标记。
+    pub turn_user_idx: Option<usize>,
+    /// 本回合用户消息在**无视觉档位**下的内容（平台视觉链代读 / 诚实剥离后的
+    /// blocks）。首次从视觉档位切到无视觉档位时算一次并缓存
+    /// （[`super::fallback::prime_non_vision_user_view`]）；缓冲区里的原图不动，
+    /// 回探切回视觉档位即原样恢复（[`super::vision_view`]）。
+    pub non_vision_user_blocks: Option<Vec<ContentBlock>>,
     /// 工具授权 oneshot 注册表（A2-3）：循环中 register/take 配对使用（运行时变异）。
     pub auth_registry: ToolAuthRegistry,
     /// 会话级已授权路径表（A2-3）：工具授权流程累积写入，循环收尾 clear（运行时变异）。
@@ -160,7 +174,12 @@ impl LoopContext {
             model,
             asst_model,
             max_tokens,
+            eff_vision,
         } = model;
+        // 本回合用户消息 = 起跑时缓冲区里最后一条 user 消息（FinalAssembleStage 把它
+        // 拼在末尾；其前的 user 行是历史工具结果载体）。取「最后一条 user」而非
+        // 「最后一条」：对末尾偶有追加的消息（如临时 system）保持稳健。
+        let turn_user_idx = messages.iter().rposition(|m| m.role == "user");
         // anatomy 从 config 搬出（非 clone：segments/基线只此一份，记录器独占）
         // config 此后只进 Deref 不可变面——take 不破坏其「构造后不可变」约定。
         let turn_cost = crate::harness::r#loop::turn_cost::TurnCostRecorder::new(std::mem::take(
@@ -173,6 +192,9 @@ impl LoopContext {
             model,
             asst_model,
             max_tokens,
+            eff_vision,
+            turn_user_idx,
+            non_vision_user_blocks: None,
             auth_registry,
             auth_session,
             messages,

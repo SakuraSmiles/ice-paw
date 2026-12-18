@@ -48,8 +48,12 @@ pub(crate) fn bound_initial_budget(agent: &mut AgentRow) -> AppResult<()> {
                 .filter(|window| *window > 0)
                 .map(|window| window as u64)
                 .or_else(|| {
-                    crate::harness::provider::default_context_window(&agent.provider, &agent.model)
-                        .map(|window| window as u64)
+                    crate::harness::capabilities::context_window(
+                        &agent.provider,
+                        &agent.model,
+                        agent.model_profile_id.as_deref(),
+                    )
+                    .map(|window| window as u64)
                 })
                 .unwrap_or(128_000)
                 .saturating_mul(3)

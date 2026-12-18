@@ -371,7 +371,7 @@ impl PipelineStage for TokenWindowStage {
 ///   （不重复 OCR，避免 N×M 次 视觉调用 + 重复提示噪声）；视觉 agent → 原样过。
 ///
 /// 另两个入口由别处接同一套适配函数：门② 工具返图（`tool_executor`）、门④ `view_attachment_image`
-/// 工具（其判断改 `effective_supports_vision`）。
+/// 工具（其判断改 `capabilities::effective_vision`）。
 ///
 /// 代读网络错误被 [`crate::harness::modal::adapt_blocks_for_vision`] 内部吸收，**绝不向上抛**
 /// （视觉适配失败不中断主对话）；凭据收集的 DB 查询失败仅降级到能拿到的凭据。
@@ -384,10 +384,11 @@ impl PipelineStage for ModalCapabilityStage {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> AppResult<()> {
-        let eff_vision = crate::harness::provider::effective_supports_vision(
+        let eff_vision = crate::harness::capabilities::effective_vision(
             ctx.agent.supports_vision,
             &ctx.agent.provider,
             &ctx.agent.model,
+            ctx.agent.model_profile_id.as_deref(),
         );
         // 视觉模型：final_blocks 原样（含事1 元提示 + 图片），历史图片也保留 → 直送模型。
         if eff_vision {

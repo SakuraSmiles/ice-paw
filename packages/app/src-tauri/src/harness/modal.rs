@@ -18,8 +18,8 @@
 //! - [`adapt_blocks_for_vision`]：按目标模型"有效视觉能力"适配 blocks——支持视觉则原样过；
 //!   否则逐图用候选凭据代读（OCR）成 `Text`，代读不了的剥离 + 诚实提示（绝不伪造）。
 //!
-//! "有效视觉能力"由 [`crate::harness::provider::model_info::effective_supports_vision`]
-//! 决定（agent 显式 `supports_vision=1` **或** 模型表自动探测，OR 关系、零 schema 改动）。
+//! "有效视觉能力"由 [`crate::harness::capabilities::effective_vision`] 决定
+//! （agent 显式 `supports_vision=1` **或** 模型的能力结论，OR 关系、零 schema 改动）。
 //!
 //! ## 与事1（`build_modality_hint`）的协作
 //! 事1 给视觉 agent 注入"你已收到 N 张图片、无需调工具"的元提示，消除"看到了却说没看到"

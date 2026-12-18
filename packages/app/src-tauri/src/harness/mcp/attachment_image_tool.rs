@@ -189,10 +189,11 @@ impl McpClient for ViewAttachmentImageTool {
         let supports_vision = agent_opt
             .as_ref()
             .map(|a| {
-                crate::harness::provider::effective_supports_vision(
+                crate::harness::capabilities::effective_vision(
                     a.supports_vision,
                     &a.provider,
                     &a.model,
+                    a.model_profile_id.as_deref(),
                 )
             })
             .unwrap_or(false);

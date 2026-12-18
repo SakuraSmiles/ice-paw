@@ -19,7 +19,10 @@
 //!   - `FallbackPlan` / `FallbackResolver` / `parse_fallback_ids()` — 链状态 +
 //!     档位解析 trait + 行列解析（生产 resolver 在 commands::model_profile_cmd）
 //!   - `fallback_trigger()` / `try_switch_model()` — 失败分类表 + 换档编排
-//!     （跳档 / swap 五字段 / model_switch 事件 + chat:model-switched toast）
+//!     （跳档 / 换入档位运行时字段 / model_switch 事件 + chat:model-switched toast）
+//!   - `apply_model_tier()` — 档位换入单点（模型五字段 + 档位视觉能力，三个换档点共用）
+//! - `vision_view`：无视觉档位的请求视图（2026-12-18）
+//!   - `non_vision_view()` — 请求出口闸：当前档位无视觉能力时，本次请求不含 Image 块
 //! - `events`：loop 事件发射
 //!   - `emit_intermediate_round_state()` — 发射中间 round-state 事件
 //! - `termination`：终止收尾辅助（U3-5 ④ loop_engine 再拆）
@@ -40,4 +43,5 @@ pub(crate) mod retry_round;
 pub(crate) mod stuck_detect;
 pub(crate) mod termination;
 pub(crate) mod token_usage;
+pub(crate) mod vision_view;
 pub(crate) mod turn_cost;

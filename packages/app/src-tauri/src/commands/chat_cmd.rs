@@ -235,10 +235,11 @@ pub async fn send_message(
     // 元提示前）clone 一份原始 blocks 专供落库，与发给 LLM 的适配视图彻底解耦。
     let persist_blocks: Vec<ContentBlock> = final_blocks.clone();
 
-    let eff_vision = crate::harness::provider::effective_supports_vision(
+    let eff_vision = crate::harness::capabilities::effective_vision(
         agent.supports_vision,
         &agent.provider,
         &agent.model,
+        agent.model_profile_id.as_deref(),
     );
     if eff_vision {
         if let Some(hint) = build_modality_hint(&final_blocks) {

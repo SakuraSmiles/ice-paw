@@ -17,15 +17,10 @@
 pub mod anthropic;
 pub mod embedding;
 pub mod mock;
-pub mod model_info;
 pub mod openai;
 pub mod probe;
 pub use anthropic::AnthropicAdapter;
 pub use mock::{MockProvider, MockScenario};
-pub use model_info::{
-    default_context_window, default_max_output_tokens, effective_supports_vision,
-    model_capabilities, ModelCapabilities,
-};
 pub use openai::OpenAiAdapter;
 
 use std::sync::Arc;
@@ -73,7 +68,9 @@ struct ProviderDesc {
     /// 隐藏条目：不进前端下拉（UI 已收敛/下线），但注册表仍可解析——
     /// 存量 agent 的创建/探测/徽标显示照常，零破坏
     hidden: bool,
-    /// 静态模型目录（起点参考；在线「拉取」按钮拿实时列表，手输永远保留）
+    /// 静态模型目录（起点参考；在线「拉取」按钮拿实时列表，手输永远保留）。
+    /// 模型能力的判定不在这里——那是 [`crate::harness::capabilities`] 的事；提案工具的
+    /// 推荐名单从这里生成（[`provider_models`]），别处不要手抄。
     models: &'static [&'static str],
 }
 
@@ -87,7 +84,7 @@ pub enum ProviderProtocol {
 /// 数据驱动的 provider 注册表（单一真相源，消除 create_provider 与
 /// default_base_url 两份 match 语句的同步风险）。
 ///
-/// 端点地址均已按官方文档核对（2026-08）：DeepSeek `api.deepseek.com` 是 API
+/// 端点地址均已按官方文档核对（2026-08；DeepSeek 的模型目录与能力 2026-12-18 复核）：DeepSeek `api.deepseek.com` 是 API
 /// 域（官网是 www.deepseek.com）；智谱双端点见 `glm` 的 alt_urls；MiniMax
 /// 统一国内站（用户拍板：不区分国内/国际）；Ollama 不进下拉（本地服务地址
 /// 因人而异，模型名也装不出来——手输模型名 + 填本机 URL 即覆盖，存量
@@ -126,11 +123,15 @@ const PROVIDERS: &[ProviderDesc] = &[
     ProviderDesc {
         name: "deepseek", protocol: ProviderProtocol::OpenAI, default_url: "https://api.deepseek.com",
         openai_url: Some("https://api.deepseek.com"),
-        alt_urls: &[], label: "DeepSeek", note: Some("V4 系 1M 窗口；vision-exp 为视觉实验模型；chat/reasoner 旧名已于 2026-07 弃用"),
+        // 模型目录按官方文档核实（2026-12-18）：现名 deepseek-flash（V4.1-Flash，原生支持
+        // 图片输入）与 deepseek-v4-pro（不支持）。旧名 deepseek-v4-flash /
+        // deepseek-v4-flash-vision-exp 仍接受但已退役，请求一律由 V4.1-Flash 处理——
+        // 目录只列现名；存量配置用旧名的照常能跑。
+        alt_urls: &[], label: "DeepSeek", note: Some("V4.1 Flash 与 V4 Pro 均 1M 窗口；Flash（deepseek-flash）支持图片输入，Pro 不支持"),
         requires_key: true, requires_base_url: false,
         key_url: Some("https://platform.deepseek.com/api_keys"),
         hidden: false,
-        models: &["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"],
+        models: &["deepseek-flash", "deepseek-v4-pro"],
     },
     ProviderDesc {
         name: "anthropic", protocol: ProviderProtocol::Anthropic, default_url: "https://api.anthropic.com",
@@ -335,6 +336,14 @@ pub fn provider_default_url(name: &str) -> String {
         .to_string()
 }
 
+/// 某厂商的静态模型目录（注册表 `models` 原样；未知厂商或无目录 = 空切片）。
+///
+/// 提案工具的「推荐模型」说明从这里生成，不要在别处手抄名单——手抄的那份曾在官方
+/// 换名之后继续推荐已退役的旧模型（2026-12-18 发现）。
+pub fn provider_models(name: &str) -> &'static [&'static str] {
+    find_provider(name).map(|d| d.models).unwrap_or(&[])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +422,21 @@ mod tests {
         // 兑底返回空串
         assert_eq!(default_base_url(""), "");
         assert_eq!(default_base_url("totally-unknown"), "");
+    }
+
+    /// 静态模型目录出口：原样返回注册表名单；未知厂商 / 无目录为空。
+    /// DeepSeek 只列官方现名（2026-12-18 核实），退役的旧名不再出现在推荐位。
+    #[test]
+    fn provider_models_mirror_registry() {
+        assert_eq!(
+            provider_models("deepseek"),
+            ["deepseek-flash", "deepseek-v4-pro"].as_slice()
+        );
+        assert!(provider_models("custom").is_empty());
+        assert!(provider_models("totally-unknown").is_empty());
+        for d in PROVIDERS {
+            assert_eq!(provider_models(d.name), d.models, "{}", d.name);
+        }
     }
 
     /// 可见目录（前端下拉数据源）：hidden 条目（旧入口/已下线）不进下拉，

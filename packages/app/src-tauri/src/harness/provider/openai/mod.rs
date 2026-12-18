@@ -28,9 +28,9 @@ use crate::error::{AppError, AppResult};
 use crate::harness::chat_state::CancellationToken;
 use crate::infra::protocol::{ChatDelta, ChatMessage, LlmProvider, ToolDef};
 
-/// 摘要调用的思考开关：复用 [`crate::harness::provider::model_info::utility_thinking`]
+/// 摘要调用的思考开关：复用 [`crate::harness::capabilities::utility_thinking`]
 /// （与视觉代读共用的唯一真相源——短输出辅助调用的思考策略不在调用点各写各的）。
-use crate::harness::provider::model_info::{utility_thinking, UtilityThinking as SummaryThinking};
+use crate::harness::capabilities::{utility_thinking, UtilityThinking as SummaryThinking};
 
 pub(crate) mod streaming;
 pub(crate) mod types;
@@ -384,8 +384,8 @@ mod tests {
     // ---------------------------------------------------------------
 
     #[test]
-    fn summary_thinking_reuses_model_info_policy() {
-        // 策略本体已提升到 model_info::utility_thinking（与视觉代读共用，测试在那边）；
+    fn summary_thinking_reuses_capability_policy() {
+        // 策略本体在 capabilities（内置表那一层，与视觉代读共用，测试在那边）；
         // 这里只钉住摘要通道仍走同一函数（改绑定会编译失败，防未来分叉）。
         assert_eq!(
             utility_thinking("glm", "glm-5.2"),

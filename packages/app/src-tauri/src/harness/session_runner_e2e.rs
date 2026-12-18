@@ -214,6 +214,20 @@ async fn run_turn_core(
     map: std::collections::HashMap<String, Arc<dyn McpClient>>,
     fallback: FallbackPlan,
 ) -> TurnFixture {
+    let text = vec![ContentBlock::text("hello")];
+    run_turn_with_blocks(pool, mock, map, fallback, text.clone(), text).await
+}
+
+/// [`run_turn_core`] 的可定制形态：本回合用户消息的 LLM 视图块与落库块由调用方给
+/// （换档后视觉适配的回归锁要构造「用户发图 + 视觉主档」的回合）。
+async fn run_turn_with_blocks(
+    pool: SqlitePool,
+    mock: Arc<MockProvider>,
+    map: std::collections::HashMap<String, Arc<dyn McpClient>>,
+    fallback: FallbackPlan,
+    llm_blocks: Vec<ContentBlock>,
+    persist_blocks: Vec<ContentBlock>,
+) -> TurnFixture {
     let emitter = CollectEmitter::default();
     let cancel = CancellationToken::new();
 
@@ -251,8 +265,8 @@ async fn run_turn_core(
         user_msg_id: user_msg_id.clone(),
         content_text: "hello".into(),
         relevance_query: None,
-        llm_blocks: vec![ContentBlock::text("hello")],
-        persist_blocks: vec![ContentBlock::text("hello")],
+        llm_blocks,
+        persist_blocks,
         attach_db_inputs: Vec::new(),
         attach_file_inputs: Vec::new(),
         emit_user_blocks: false,
@@ -1008,13 +1022,18 @@ impl FallbackResolver for MapResolver {
                     id: profile_id.to_string(),
                 })?;
         let model = provider.model.clone();
+        // 档位视觉判定与生产 resolver 同一入口；e2e 的 agent 不开显式开关（0），
+        // 完全由 mock 的模型名查内置表——换档回归锁靠它让主/降级档判定不同
+        let eff_vision =
+            crate::harness::capabilities::effective_vision(0, "mock", &model, Some(profile_id));
         Ok(ResolvedModel {
             profile_id: profile_id.to_string(),
             alias,
             provider,
             api_key: "fb-key".into(),
             model: model.clone(),
-            max_tokens: effective_output_cap(agent_max_tokens, "mock", &model),
+            max_tokens: effective_output_cap(agent_max_tokens, "mock", &model, Some(profile_id)),
+            eff_vision,
         })
     }
 }
@@ -1637,4 +1656,392 @@ async fn vision_agent_tool_image_persisted_and_passed_to_llm() {
     }
     assert_eq!(tool_msgs, 1, "视觉 agent 的下轮请求应保留 1 个 Image 供模型直读");
     expect_png_b64(&llm_img.unwrap_or_default(), "下轮 LLM 请求的 Image");
+}
+
+// =========================================================================
+// 换档后的视觉能力（2026-12-18 缺陷修复回归锁）
+//
+// 缺陷：有效视觉能力每回合按主模型算一次后不再变——降级链换到无视觉档位后，
+// 阶段 G 的剥离与门② 的注入仍按主模型判断，图片照样发给无视觉模型（请求被拒，
+// 且这类错误不触发换档，回合直接报错）。
+// 修后不变式：视觉能力随**当前实际档位**走；无视觉档位的请求里绝不出现 Image 块。
+// =========================================================================
+
+/// 让 agent-1 的主模型成为「表内视觉模型」且不靠显式开关——判定完全由模型表
+/// 驱动，这样换到表外的纯文本档位后，按档位重算才会得到不同的结果。
+async fn set_main_model_to_table_vision(pool: &SqlitePool) {
+    sqlx::query(
+        "UPDATE agents SET model = 'glm-5.3-flash', supports_vision = 0 WHERE id = 'agent-1'",
+    )
+    .execute(pool)
+    .await
+    .expect("set table-vision main model");
+}
+
+/// 夹具前提：两个模型名在模型表里的视觉判定必须一有一无（表会演进——前提失效时
+/// 在这里报清楚，而不是让下游断言变成无法解释的失败）。
+fn assert_fixture_models_differ_in_vision() {
+    use crate::harness::capabilities::effective_vision as vision;
+    assert!(
+        vision(0, "anthropic", "glm-5.3-flash", None),
+        "夹具前提：主档模型名须命中内置表的视觉档"
+    );
+    assert!(
+        !vision(0, "mock", "deepseek-v4-pro", None),
+        "夹具前提：降级档模型名须不命中内置表的视觉档"
+    );
+}
+
+/// 1×1 红 PNG 的 base64（用户发图用；PngTool 同款字节）。
+fn tiny_png_b64() -> String {
+    let img = image::RgbImage::from_pixel(1, 1, image::Rgb([200, 40, 40]));
+    let mut buf = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .expect("encode png");
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, buf)
+}
+
+/// 断言一次 LLM 请求里没有任何 Image 块；返回其中全部文本（Text 块 +
+/// ToolResult 正文）拼接，供调用方继续断言文案。
+fn assert_no_images(label: &str, msgs: &[crate::infra::protocol::ChatMessage]) -> String {
+    let mut text = String::new();
+    for m in msgs {
+        let n = count_images(&m.content);
+        assert_eq!(
+            n, 0,
+            "{label}：{:?} 消息含 {n} 个 Image——无视觉档位不得收到图片",
+            m.role
+        );
+        for b in &m.content {
+            match b {
+                ContentBlock::Text { text: t } => {
+                    text.push_str(t);
+                    text.push('\n');
+                }
+                ContentBlock::ToolResult { content, .. } => {
+                    text.push_str(content);
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+    }
+    text
+}
+
+/// 本回合用户消息，与 `chat_cmd::send_message` 的拼装同构。返回 `(LLM 视图块,
+/// 落库块)`：视觉 agent 的 LLM 视图带事1 元提示；落库块在插入元提示**之前**克隆
+/// （发送侧同序）——适配只许改发给模型的视图，不许污染落库内容。
+fn user_blocks_with_image() -> (Vec<ContentBlock>, Vec<ContentBlock>) {
+    let persist = vec![
+        ContentBlock::image(tiny_png_b64(), "image/png"),
+        ContentBlock::text("这张图是什么颜色"),
+    ];
+    let hint = crate::harness::attachments::build_modality_hint(&persist)
+        .expect("有图应返回元提示块");
+    let mut llm = persist.clone();
+    llm.insert(0, hint);
+    (llm, persist)
+}
+
+/// 工具返图：视觉主档 quota 即时换档到无视觉档位后——
+/// 1. 无视觉档位的每一次请求都不含 Image（修前：门② 仍注入原图、阶段 G 仍保留）；
+/// 2. 工具结果按无视觉路径处理（诚实说明写进 content，模型语义不丢）；
+/// 3. 落库行与 live 事件仍带图（给用户看的图不依赖模型的视觉能力）。
+#[tokio::test]
+async fn fallback_to_non_vision_tier_never_receives_tool_images() {
+    assert_fixture_models_differ_in_vision();
+    let pool = seeded_pool("{}").await;
+    set_main_model_to_table_vision(&pool).await;
+    seed_profile(&pool, "mp-main").await;
+    seed_profile(&pool, "mp-b").await;
+
+    let main = Arc::new(MockProvider::new(
+        "glm-5.3-flash",
+        MockScenario::FailNTimesThenNormal {
+            error_message:
+                "HTTP 429: {\"code\":1113,\"message\":\"余额不足或无可用资源包\"}（mock）".into(),
+            times: 5,
+        },
+    ));
+    // 降级档：先调返图工具，再收尾
+    let backup = Arc::new(MockProvider::new(
+        "deepseek-v4-pro",
+        MockScenario::ToolCallThenText {
+            tool_name: "show_image".into(),
+            arguments: r#"{"path":"e2e.png"}"#.into(),
+        },
+    ));
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("mp-b".to_string(), ("纯文本档".to_string(), backup.clone()));
+    let mut map = std::collections::HashMap::new();
+    map.insert("show_image".to_string(), Arc::new(PngTool) as Arc<dyn McpClient>);
+
+    let mut fx = run_turn_core(
+        pool,
+        main.clone(),
+        map,
+        FallbackPlan::new(
+            vec!["mp-b".into()],
+            Arc::new(MapResolver { entries }),
+            Some("mp-main".into()),
+            1024,
+            false,
+        ),
+    )
+    .await;
+    let summary = finish(&mut fx).await;
+    assert_eq!(summary.finish_reason, "stop", "换档后回合应正常完成");
+    assert_eq!(main.call_count(), 1, "Quota 即时换档：主档失败一次即换");
+
+    let backup_calls = backup.received_messages();
+    assert_eq!(backup_calls.len(), 2, "无视觉档位：工具轮 + 收尾轮");
+    for (i, msgs) in backup_calls.iter().enumerate() {
+        assert_no_images(&format!("无视觉档位第 {i} 次请求"), msgs);
+    }
+    // 门② 走的是无视觉路径：工具结果 content 带诚实说明（e2e 未配置视觉读取 →
+    // 无凭据代读）。修前这里是「原图直塞」——content 只有工具自己的 JSON。
+    let second = assert_no_images("无视觉档位第 1 次请求", &backup_calls[1]);
+    assert!(
+        second.contains("当前模型无视觉能力"),
+        "工具结果应说明图片按无视觉方式处理，实际: {second}"
+    );
+
+    // 落库行仍含 Image（前端展示数据源）
+    let rows = message_rows(&fx.pool).await;
+    let tool_row = rows
+        .iter()
+        .find(|r| r.role == "user" && r.content_blocks.contains("tool_result"))
+        .expect("tool_result 行");
+    let blocks: Vec<ContentBlock> =
+        serde_json::from_str(&tool_row.content_blocks).expect("blocks json");
+    assert_eq!(count_images(&blocks), 1, "Image 块必须落库");
+    expect_png_b64(&first_image_data(&blocks).unwrap_or_default(), "落库 tool_result 行（换档后）");
+
+    // live 事件仍带图 + 门② 的代读/剥离入日志
+    let ui = fx.emitter.events.lock().expect("emitter").clone();
+    let tr = ui
+        .iter()
+        .find(|(n, _)| n == "chat:tool-result")
+        .expect("tool-result 事件");
+    assert!(
+        tr.1["images"].as_array().is_some_and(|a| !a.is_empty()),
+        "事件须携带图"
+    );
+    let events = event_rows(&fx.pool).await;
+    assert_event_invariants(&events, &fx.user_msg_id);
+    assert!(
+        events.iter().any(|e| e.kind == "modal_adapted"
+            && e.payload.contains("\"stage\":\"tool_image\"")),
+        "门② 的无视觉适配应入日志: {:?}",
+        kinds(&events)
+    );
+}
+
+/// 用户发图：视觉主档首次请求即 quota 失败 → 换到无视觉档位——无视觉档位收到的是
+/// 文字（代读结果或诚实说明），不是原图；视觉元提示（「你已直接收到 N 张图」）也不
+/// 随视图下发（它与「图片已省略」自相矛盾）。
+#[tokio::test]
+async fn fallback_to_non_vision_tier_adapts_user_images() {
+    assert_fixture_models_differ_in_vision();
+    let pool = seeded_pool("{}").await;
+    set_main_model_to_table_vision(&pool).await;
+    seed_profile(&pool, "mp-main").await;
+    seed_profile(&pool, "mp-b").await;
+
+    let main = Arc::new(MockProvider::new(
+        "glm-5.3-flash",
+        MockScenario::FailNTimesThenNormal {
+            error_message:
+                "HTTP 429: {\"code\":1113,\"message\":\"余额不足或无可用资源包\"}（mock）".into(),
+            times: 5,
+        },
+    ));
+    let backup = Arc::new(MockProvider::new(
+        "deepseek-v4-pro",
+        MockScenario::FailNTimesThenNormal {
+            error_message: "不可达（降级档 times=0）".into(),
+            times: 0,
+        },
+    ));
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("mp-b".to_string(), ("纯文本档".to_string(), backup.clone()));
+
+    let (llm_blocks, persist_blocks) = user_blocks_with_image();
+    let mut fx = run_turn_with_blocks(
+        pool,
+        main.clone(),
+        std::collections::HashMap::new(),
+        FallbackPlan::new(
+            vec!["mp-b".into()],
+            Arc::new(MapResolver { entries }),
+            Some("mp-main".into()),
+            1024,
+            false,
+        ),
+        llm_blocks,
+        persist_blocks,
+    )
+    .await;
+    let summary = finish(&mut fx).await;
+    assert_eq!(summary.finish_reason, "stop", "换档后回合应正常完成");
+
+    // 视觉主档那一次：收到原图
+    let main_calls = main.received_messages();
+    assert_eq!(main_calls.len(), 1);
+    let main_user = main_calls[0].last().expect("本回合用户消息");
+    assert_eq!(count_images(&main_user.content), 1, "视觉主档应收到原图");
+
+    // 无视觉档位那一次：没有原图，有诚实说明，没有视觉元提示
+    let backup_calls = backup.received_messages();
+    assert_eq!(backup_calls.len(), 1);
+    let text = assert_no_images("无视觉档位请求", &backup_calls[0]);
+    assert!(text.contains("这张图是什么颜色"), "用户正文保留: {text}");
+    assert!(
+        text.contains("当前模型不支持视觉"),
+        "应说明图片无法识别及原因（e2e 未配置视觉读取）: {text}"
+    );
+    assert!(
+        !text.contains("你已通过视觉通道直接收到"),
+        "视觉元提示不得下发给无视觉档位: {text}"
+    );
+
+    // 适配只改 LLM 视图：落库的用户消息仍是原图
+    let rows = message_rows(&fx.pool).await;
+    let user_row = rows.iter().find(|r| r.role == "user").expect("user 行");
+    assert_eq!(count_images(&blocks_of(user_row)), 1, "落库内容不被适配视图污染");
+
+    // 模型真实消费的内容入日志（Model-visible means logged）
+    let events = event_rows(&fx.pool).await;
+    assert_event_invariants(&events, &fx.user_msg_id);
+    let adapted: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "modal_adapted")
+        .collect();
+    assert_eq!(adapted.len(), 1, "换档时的用户图片适配恰一条: {:?}", kinds(&events));
+    assert!(
+        adapted[0].payload.contains("\"stage\":\"fallback_switch\""),
+        "payload: {}",
+        adapted[0].payload
+    );
+}
+
+/// 回探切回：无视觉档位期间缓冲区里的原图不被破坏——冷却期满回探主档（视觉）
+/// 成功后，主档再次收到原始图片；无视觉档位那一次请求里没有原图。
+#[tokio::test]
+async fn probe_back_to_vision_primary_restores_raw_user_images() {
+    assert_fixture_models_differ_in_vision();
+    let pool = seeded_pool("{}").await;
+    set_main_model_to_table_vision(&pool).await;
+    seed_profile(&pool, "mp-main").await;
+    seed_profile(&pool, "mp-b").await;
+
+    // 主档：第 1 次 quota 失败 → 第 2 次（回探）正常
+    let main = Arc::new(MockProvider::new(
+        "glm-5.3-flash",
+        MockScenario::FailNTimesThenNormal {
+            error_message:
+                "HTTP 429: {\"code\":1113,\"message\":\"余额不足或无可用资源包\"}（mock）".into(),
+            times: 1,
+        },
+    ));
+    // 降级档：产出一次工具调用撑出第二轮（回探发生在轮顶）
+    let backup = Arc::new(MockProvider::new(
+        "deepseek-v4-pro",
+        MockScenario::ToolCallThenText {
+            tool_name: "echo".into(),
+            arguments: r#"{"msg":"hi"}"#.into(),
+        },
+    ));
+    let mut entries = std::collections::HashMap::new();
+    entries.insert("mp-b".to_string(), ("纯文本档".to_string(), backup.clone()));
+    entries.insert("mp-main".to_string(), ("主档".to_string(), main.clone()));
+    let mut map = std::collections::HashMap::new();
+    map.insert("echo".to_string(), Arc::new(EchoTool) as Arc<dyn McpClient>);
+
+    let (llm_blocks, persist_blocks) = user_blocks_with_image();
+    let mut fx = run_turn_with_blocks(
+        pool,
+        main.clone(),
+        map,
+        FallbackPlan::new(
+            vec!["mp-b".into()],
+            Arc::new(MapResolver { entries }),
+            Some("mp-main".into()),
+            1024,
+            false,
+        )
+        .with_probe_cooldown(Duration::from_secs(0)),
+        llm_blocks,
+        persist_blocks,
+    )
+    .await;
+    let summary = finish(&mut fx).await;
+    assert_eq!(summary.finish_reason, "stop");
+    assert_eq!(main.call_count(), 2, "主档：quota 失败一次 + 回探一次");
+    assert_eq!(backup.call_count(), 1, "降级档只在换出期间被调一次");
+
+    // 无视觉档位：没有原图，有诚实说明
+    let backup_calls = backup.received_messages();
+    let text = assert_no_images("无视觉档位请求", &backup_calls[0]);
+    assert!(text.contains("当前模型不支持视觉"), "应说明图片无法识别: {text}");
+    assert!(
+        !text.contains("你已通过视觉通道直接收到"),
+        "视觉元提示不得下发给无视觉档位: {text}"
+    );
+
+    // 切回视觉主档：原图与元提示原样回来
+    let main_calls = main.received_messages();
+    let restored = assert_eq_images(1, "回探后主档请求", &main_calls[1]);
+    assert!(
+        restored.contains("你已通过视觉通道直接收到"),
+        "切回视觉档位后元提示应恢复: {restored}"
+    );
+    assert!(
+        !restored.contains("当前模型不支持视觉"),
+        "切回视觉档位后不应残留无视觉说明: {restored}"
+    );
+
+    // 换出 + 切回两事件；用户图片适配只做一次（缓存复用，不重复代读）
+    let events = event_rows(&fx.pool).await;
+    assert_event_invariants(&events, &fx.user_msg_id);
+    let switches: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "model_switch")
+        .collect();
+    assert_eq!(switches.len(), 2, "换出 + 切回: {:?}", kinds(&events));
+    let adapted = events
+        .iter()
+        .filter(|e| e.kind == "modal_adapted")
+        .count();
+    assert_eq!(adapted, 1, "用户图片适配恰一次: {:?}", kinds(&events));
+}
+
+/// 断言一次 LLM 请求里 Image 块的数量恰为 `want`；返回其中全部文本拼接。
+fn assert_eq_images(
+    want: usize,
+    label: &str,
+    msgs: &[crate::infra::protocol::ChatMessage],
+) -> String {
+    let mut text = String::new();
+    let mut images = 0usize;
+    for m in msgs {
+        for b in &m.content {
+            match b {
+                ContentBlock::Image { .. } => images += 1,
+                ContentBlock::Text { text: t } => {
+                    text.push_str(t);
+                    text.push('\n');
+                }
+                ContentBlock::ToolResult { content, .. } => {
+                    text.push_str(content);
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(images, want, "{label}：Image 块数量");
+    text
 }

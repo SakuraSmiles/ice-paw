@@ -121,16 +121,32 @@ pub(crate) async fn resolve_profile_credentials(
 /// 生产档位解析器：profile → 完整可换入档位。
 ///
 /// 适配器恒重建（`create_provider` 按新 provider/model 组装，构造成本可忽略）；
-/// max_tokens 按 `effective_output_cap` 公式以新模型重算。resolve 的 Err 由
-/// 调用方按「跳过该档」处理（对齐视觉链逐候选语义）。
+/// max_tokens 按 `effective_output_cap` 公式以新模型重算；视觉能力按
+/// `capabilities::effective_vision`（agent 显式开关 + **档位自己的** provider/model/配置）
+/// 判定。resolve 的 Err 由调用方按「跳过该档」处理（对齐视觉链逐候选语义）。
 pub struct ProfileFallbackResolver {
     app: AppHandle,
     pool: SqlitePool,
+    /// 运行 agent 的显式视觉开关行值（`AgentRow.supports_vision`，非零 = 开）。
+    /// 降级链装配经 [`Self::with_agent_vision`] 带上；默认 0 = 纯按模型表判定
+    /// （Router 决策等纯文本调用方不关心视觉，保持两参构造零改动）。
+    agent_supports_vision: i32,
 }
 
 impl ProfileFallbackResolver {
     pub fn new(app: AppHandle, pool: SqlitePool) -> Self {
-        Self { app, pool }
+        Self {
+            app,
+            pool,
+            agent_supports_vision: 0,
+        }
+    }
+
+    /// 带上 agent 的显式视觉开关——降级链装配用（档位视觉判定与回合起点同一公式：
+    /// 显式开 **或** 档位模型命中模型表）。
+    pub(crate) fn with_agent_vision(mut self, agent_supports_vision: i32) -> Self {
+        self.agent_supports_vision = agent_supports_vision;
+        self
     }
 }
 
@@ -149,6 +165,13 @@ impl FallbackResolver for ProfileFallbackResolver {
             cred.base_url.as_deref(),
             cache_prompt,
         )?;
+        // 档位自己的视觉判定（换档后阶段 G / 门② / 请求视图都按它办）
+        let eff_vision = crate::harness::capabilities::effective_vision(
+            self.agent_supports_vision,
+            &cred.profile.provider,
+            &cred.profile.model,
+            Some(profile_id),
+        );
         Ok(ResolvedModel {
             profile_id: profile_id.to_string(),
             alias: cred.profile.alias.clone(),
@@ -159,7 +182,9 @@ impl FallbackResolver for ProfileFallbackResolver {
                 agent_max_tokens,
                 &cred.profile.provider,
                 &cred.profile.model,
+                Some(profile_id),
             ),
+            eff_vision,
         })
     }
 }
@@ -177,8 +202,8 @@ pub(crate) fn production_fallback_plan(
 }
 
 /// 链 → FallbackPlan 的组装内核（production / 委派继承共用）。
-/// resolve 参数恒取**运行 agent**（child）的行值——max_tokens 原值与
-/// cache_prompt 是 agent 级偏好，不随链来自谁而变。
+/// resolve 参数恒取**运行 agent**（child）的行值——max_tokens 原值、cache_prompt 与
+/// 显式视觉开关都是 agent 级偏好，不随链来自谁而变。
 fn fallback_plan_from_chain(
     app: &AppHandle,
     pool: &SqlitePool,
@@ -190,7 +215,10 @@ fn fallback_plan_from_chain(
     }
     FallbackPlan::new(
         chain,
-        Arc::new(ProfileFallbackResolver::new(app.clone(), pool.clone())),
+        Arc::new(
+            ProfileFallbackResolver::new(app.clone(), pool.clone())
+                .with_agent_vision(agent.supports_vision),
+        ),
         agent.model_profile_id.clone(),
         agent.max_tokens,
         agent.cache_prompt != 0,

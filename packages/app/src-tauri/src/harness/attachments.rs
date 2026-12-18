@@ -389,6 +389,17 @@ pub(crate) fn pdf_vision_hint(message_id: &str) -> String {
     )
 }
 
+/// 视觉元提示的固定开头。发送侧（[`build_modality_hint`]）生成、请求视图侧
+/// （换到无视觉档位后要把它滤掉）共用同一来源——措辞漂移时两边一起变，不会漏滤。
+pub(crate) const MODALITY_HINT_PREFIX: &str = "[系统提示：你已通过视觉通道直接收到";
+
+/// 该块是否为发送侧注入的视觉元提示（[`build_modality_hint`] 的产物）。
+pub(crate) fn is_modality_hint(block: &ContentBlock) -> bool {
+    block
+        .as_text()
+        .is_some_and(|t| t.starts_with(MODALITY_HINT_PREFIX))
+}
+
 /// 构造"视觉模态元信息"提示块（事1，2026-08-12）。
 ///
 /// agent 通过 Image 块（视觉通道）已直接看到图片，但工具列表里的视觉 MCP
@@ -409,7 +420,7 @@ pub(crate) fn build_modality_hint(blocks: &[ContentBlock]) -> Option<ContentBloc
         return None;
     }
     Some(ContentBlock::text(format!(
-        "[系统提示：你已通过视觉通道直接收到本次消息附带的 {image_count} 张图片，\
+        "{MODALITY_HINT_PREFIX}本次消息附带的 {image_count} 张图片，\
          无需调用任何图片分析工具即可看到其完整内容；仅在需要 OCR / 图像对比 / UI 转代码\
          等深度处理时才调用相应工具。]"
     )))
@@ -448,6 +459,25 @@ mod tests {
     fn modality_hint_none_without_image() {
         let blocks = vec![ContentBlock::text("纯文本消息")];
         assert!(build_modality_hint(&blocks).is_none(), "无图不应注入提示块");
+    }
+
+    /// 识别与生成同源：`build_modality_hint` 的产物必被 `is_modality_hint` 认出；
+    /// 只是提到「图片」的普通文本不得被误认（否则无视觉视图会滤掉用户/工具正文）。
+    #[test]
+    fn modality_hint_is_recognizable_by_its_producer() {
+        let blocks = vec![
+            ContentBlock::image("x", "image/png"),
+            ContentBlock::text("hi"),
+        ];
+        let hint = build_modality_hint(&blocks).expect("有图应返回提示块");
+        assert!(
+            is_modality_hint(&hint),
+            "生成侧的提示块必须被识别侧认出（两边共用 MODALITY_HINT_PREFIX）"
+        );
+        assert!(!is_modality_hint(&ContentBlock::text(
+            "系统提示：这张图片里的表格请汇总"
+        )));
+        assert!(!is_modality_hint(&ContentBlock::image("x", "image/png")));
     }
 
     // --- materialize_file_blocks 软失败（0 字节 / 损坏附件不阻塞整条消息）---

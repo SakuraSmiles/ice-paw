@@ -16,6 +16,7 @@ pub mod auto_approve;
 pub mod backfill;
 pub mod batch_writer;
 pub mod budget;
+pub mod capabilities;
 pub mod channel;
 pub mod chat_state;
 pub mod cleanup;

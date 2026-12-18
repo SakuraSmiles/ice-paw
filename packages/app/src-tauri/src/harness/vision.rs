@@ -3,7 +3,7 @@
 //! 扫描件/图片型附件文本提取为空，只能靠视觉模型读图。视觉路由为**两档制**
 //!（2026-08-27 收敛，取代旧三环 fallback）：
 //!
-//! - agent 模型有视觉（`effective_supports_vision`）→ 图直发 agent，本模块不参与。
+//! - agent 模型有视觉（`capabilities::effective_vision`）→ 图直发 agent，本模块不参与。
 //! - agent 模型无视觉 → 用**平台视觉配置**（设置-通用-视觉读取）代读：主模型 +
 //!   可选降级链（[`resolve_vision_entries`]），按序尝试、首个成功即用，marker 标注
 //!   实际读图模型。未配置 → 剥图 + 诚实提示（绝不伪造）。
@@ -154,10 +154,10 @@ pub async fn describe_image(
         body["max_tokens"] = serde_json::json!(2048);
     }
 
-    // 思考开关：与摘要通道共用 model_info::utility_thinking（唯一真相源）。
+    // 思考开关：与摘要通道共用 capabilities::utility_thinking（唯一真相源）。
     // 不注入的话，思考常开模型（glm-5.3 系）会把 2048 额度烧在推理通道 → 空回复
     //（同 540490e 摘要 bug 的形状）。JSON 形状与 openai::types::ChatRequest 对齐。
-    use crate::harness::provider::model_info::{utility_thinking, UtilityThinking};
+    use crate::harness::capabilities::{utility_thinking, UtilityThinking};
     match utility_thinking(provider, model) {
         UtilityThinking::None => {}
         UtilityThinking::Disabled => {

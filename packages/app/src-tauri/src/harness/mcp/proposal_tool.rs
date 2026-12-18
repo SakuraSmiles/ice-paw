@@ -130,6 +130,41 @@ fn into_proposal_action(args: &ProposeConfigArgs) -> AppResult<ProposalAction> {
     }
 }
 
+/// 可以经提案新建 agent 的厂商——`provider` 字段的取值，也是推荐名单的出场顺序。
+const PROPOSABLE_PROVIDERS: [&str; 5] = ["anthropic", "openai", "deepseek", "glm", "minimax"];
+
+/// 推荐名单里每个厂商最多列几个模型（注册表顺序即推荐顺序）。
+const RECOMMENDED_MODELS_PER_PROVIDER: usize = 4;
+
+/// `model` 字段的说明文字。推荐名单**现查**厂商注册表，并标出能力入口判为支持图片输入的模型。
+///
+/// 这里原来手抄一份名单，官方换名之后它仍在推荐已退役的旧模型（DeepSeek，2026-12-18 发现）。
+/// 名单与「视觉」标注各自只有一个真相源，本文件不再保存任何模型事实。
+fn model_field_description() -> String {
+    let mut note = String::from("【create_agent 必填】模型名称。各厂商推荐（标「视觉」的可直接处理图片）：");
+    let vendors: Vec<String> = PROPOSABLE_PROVIDERS
+        .iter()
+        .filter_map(|vendor| {
+            let catalog = crate::harness::provider::provider_models(vendor);
+            let models: Vec<String> = catalog
+                .iter()
+                .take(RECOMMENDED_MODELS_PER_PROVIDER)
+                .map(|model| {
+                    if crate::harness::capabilities::effective_vision(0, vendor, model, None) {
+                        format!("{model}(视觉)")
+                    } else {
+                        (*model).to_string()
+                    }
+                })
+                .collect();
+            (!models.is_empty()).then(|| format!("{vendor}→{}", models.join(" / ")))
+        })
+        .collect();
+    note.push_str(&vendors.join("；"));
+    note.push_str("。简单任务选小模型，复杂推理/编程选大模型。");
+    note
+}
+
 #[async_trait]
 impl McpClient for ProposeConfigChangeTool {
     fn name(&self) -> &str {
@@ -185,12 +220,12 @@ impl McpClient for ProposeConfigChangeTool {
                 },
                 "provider": {
                     "type": "string",
-                    "enum": ["anthropic", "openai", "deepseek", "glm", "minimax"],
+                    "enum": PROPOSABLE_PROVIDERS,
                     "description": "【create_agent 必填】LLM 厂商。根据用户偏好或任务需要选择。"
                 },
                 "model": {
                     "type": "string",
-                    "description": "【create_agent 必填】模型名称。各厂商推荐：anthropic→claude-sonnet-5 / claude-opus-5 / claude-haiku-4-5；openai→gpt-4o / gpt-4o-mini / o3-mini；deepseek→deepseek-v4-pro / deepseek-v4-flash / deepseek-v4-flash-vision-exp(视觉)；glm→glm-5.3 / glm-5.3-flash(多模态) / glm-5.2；minimax→MiniMax-M3 / MiniMax-M2.5。简单任务选小模型，复杂推理/编程选大模型。"
+                    "description": model_field_description()
                 },
                 "api_key": {
                     "type": "string",
@@ -500,6 +535,35 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&serde_json::json!("summary")));
+        // provider 取值与推荐名单同源（同一个常量）
+        assert_eq!(
+            params["properties"]["provider"]["enum"],
+            serde_json::json!(PROPOSABLE_PROVIDERS)
+        );
+        assert_eq!(
+            params["properties"]["model"]["description"],
+            serde_json::json!(model_field_description())
+        );
+    }
+
+    /// 推荐名单从厂商注册表现查：列出的都是该厂商目录里排在最前的模型，不再出现已退役的
+    /// 旧名（手抄的那份曾一直推荐 DeepSeek 的旧模型）；「视觉」标注来自能力入口。
+    #[test]
+    fn model_recommendation_comes_from_provider_catalog() {
+        let note = model_field_description();
+        for vendor in PROPOSABLE_PROVIDERS {
+            let catalog = crate::harness::provider::provider_models(vendor);
+            let first = catalog.first().expect("可提案的厂商应有静态模型目录");
+            assert!(note.contains(&format!("{vendor}→")), "{vendor}");
+            assert!(note.contains(first), "{vendor} 的首选 {first} 应出现在说明里");
+        }
+        assert!(note.contains("deepseek→deepseek-flash(视觉) / deepseek-v4-pro"));
+        assert!(!note.contains("deepseek-v4-flash"), "退役的旧名不应再被推荐");
+        assert!(note.contains("glm-5.3-flash(视觉)"));
+        assert!(
+            note.contains("glm→glm-5.3 / glm-5.3-flash(视觉)"),
+            "纯文本的旗舰不标视觉，多模态的 flash 标视觉: {note}"
+        );
     }
 
     #[tokio::test]

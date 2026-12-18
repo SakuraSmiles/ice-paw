@@ -1,11 +1,31 @@
-//! 已知模型的上下文窗口默认值（策展表）。
+//! 模型能力的内置表（策展表，随版本发布的先验）。
 //!
-//! 用于 `ContextBudget.max_input_tokens` 的运行时解析：当 agent 未显式设置
-//! `context_window`（DB 列为 NULL）时，按 `(provider, model)` 查表取默认；
-//! 查不到则由调用方回退（见 `chat_cmd.rs` 接线点）。
+//! **只经 [`crate::harness::capabilities`] 读取**——本模块是它的私有子模块，调用点直接
+//! import 不到（单一入口由编译器保证，不靠纪律）。这里是「内置表这一层」：纯按
+//! `(provider, model)` 查表，没有快照，也没有网络请求。
 //!
-//! 数值来自厂商文档 / OpenRouter（2026-08 web 核实），仅收录项目实际使用的
-//! 模型族；新增模型时在此追加一行即可，无需迁移。
+//! - [`default_context_window`]：上下文窗口默认值。agent 未显式设置 `context_window`
+//!   （DB 列为 NULL）时按表取默认，查不到由调用方回退。
+//! - [`default_max_output_tokens`]：单轮最大输出（保守值）。
+//! - [`model_capabilities`] / [`effective_supports_vision`]：是否支持图片输入。
+//! - [`utility_thinking`]：辅助调用（摘要 / 视觉代读）的思考开关策略。
+//!
+//! # 来源与核实日期
+//!
+//! 每条结论都要说得出处；修订条目时同步更新这张表。
+//!
+//! | 条目 | 来源 | 核实日期 |
+//! |---|---|---|
+//! | DeepSeek：V4 系 1M 窗口；Flash 支持图片输入（现名 `deepseek-flash`，旧名 `deepseek-v4-flash`）；V4 Pro 不支持 | 官方 Models & Pricing、Vision 指南（api-docs.deepseek.com） | 2026-12-18 |
+//! | 其余条目（MiniMax / GLM / Claude / OpenAI / 通义 / DeepSeek-VL） | 厂商文档、OpenRouter | 2026-08，此后未逐条复核 |
+//!
+//! # 这张表不是能力的最终来源
+//!
+//! 它是冷启动与离线的保底。同一个模型名的能力会随时间变化，也取决于哪个端点在提供服务
+//! （DeepSeek 在 V4.1 把视觉并入 Flash 主线，这张表晚了数月才跟上，期间一直被判成纯文本）。
+//! 所以：新增或修订条目之前先查官方文档，不要沿用记忆或别处的手抄名单；
+//! 上层的能力快照（本机实测）落地后，表只在没有实测结论时兜底。
+//! 设计与落地顺序见 docs/model-capabilities-dynamic-design.md。
 
 /// 按 `(provider, model)` 返回已知模型的上下文窗口（token 数）。
 ///
@@ -22,8 +42,10 @@ pub fn default_context_window(_provider: &str, model: &str) -> Option<usize> {
     if m.contains("minimax-m3") {
         return Some(1_048_576);
     }
-    // DeepSeek-V4（Pro / Flash 共享 1M，2026-04 发布）
-    if m.contains("deepseek-v4") {
+    // DeepSeek：V4 系（Pro / Flash 共享 1M，2026-04 发布）+ 现名 deepseek-flash（V4.1-Flash，
+    // 1M；官方 Models & Pricing，2026-12-18 核实）。旧名 deepseek-v4-flash 仍接受，请求由
+    // 同一模型提供服务。窗口不分工厂商：1M 是模型自身的属性。
+    if m.contains("deepseek-v4") || m.contains("deepseek-flash") {
         return Some(1_000_000);
     }
     // GLM-5-Turbo：200K（max output 128K）
@@ -71,6 +93,7 @@ pub fn default_max_output_tokens(_provider: &str, model: &str) -> Option<usize> 
     // 主流大模型统一给 32K（保守、覆盖长输出、不撞 window）
     if m.contains("minimax-m3")
         || m.contains("deepseek-v4")
+        || m.contains("deepseek-flash") // 现名（V4.1-Flash）；旧名经上一行命中
         || m.contains("glm-5-turbo")
         || m.contains("glm5-turbo")
         || m.contains("glm-5.1")
@@ -104,9 +127,11 @@ pub struct ModelCapabilities {
 }
 
 /// 按 `(provider, model)` 返回已知模型的模态能力。匹配规则同
-/// [`default_context_window`]：model 名大小写不敏感、子串包含。`provider` 当前未参与
-/// 判定（model 名已是强信号），保留参数以便未来按厂商细分。
-pub fn model_capabilities(_provider: &str, model: &str) -> ModelCapabilities {
+/// [`default_context_window`]：model 名大小写不敏感、子串包含。
+///
+/// `provider` 目前只有 DeepSeek Flash 一条参与判定：同一个模型名在厂商自己的端点上
+/// 支持图片输入，在第三方托管上可能仍是纯文本的老版本。
+pub fn model_capabilities(provider: &str, model: &str) -> ModelCapabilities {
     let m = model.to_lowercase();
     let vision = m.contains("gpt-4o")        // gpt-4o / gpt-4o-mini（OpenAI 视觉主力）
         || m.contains("gpt-4-vision")
@@ -126,10 +151,19 @@ pub fn model_capabilities(_provider: &str, model: &str) -> ModelCapabilities {
         || m.contains("glm-5v") || m.contains("glm-5.3-flash")
         || m.contains("qwen-vl") || m.contains("qwen2-vl") || m.contains("qwenvl") // 通义视觉
         || m.contains("minimax-m3")          // MiniMax M3 支持视觉（M2.x 不支持，不匹配 m3）
-        // DeepSeek 视觉两线：开源 VL 系列 + API 实验模型 deepseek-v4-flash-vision-exp
-        //（2026-08 上线；连字符锚定 "-vision" 防 "provision" 类误报）。v4 chat
-        // 纯文本不含 -vl/-vision → 保守 false
-        || m.contains("deepseek-vl") || m.contains("-vision");
+        // DeepSeek（官方 Models & Pricing / Vision 指南，2026-12-18 核实）：
+        // - 开源 VL 系列：名字自带模态，不分端点；
+        // - Flash 系（现名 deepseek-flash，旧名 deepseek-v4-flash）：V4.1 起原生支持图片输入，
+        //   旧名仍接受、请求由同一模型提供服务。**只对 provider == "deepseek" 判为支持**——
+        //   同一个名字在第三方托管上可能还是纯文本的老版本，那里维持保守。判错的方向是
+        //   安全的：至多多走一次代读，不会把图硬发给不收图的模型。（依据是厂商 id，本函数
+        //   看不到自定义地址：把别的地址挂在该厂商名下的，也按官方算）
+        // - V4 Pro：官方明示不支持，不命中。
+        || m.contains("deepseek-vl")
+        || (provider == "deepseek"
+            && (m.contains("deepseek-flash") || m.contains("deepseek-v4-flash")))
+        // 连字符锚定 "-vision"，防 "provision" 类误报
+        || m.contains("-vision");
     ModelCapabilities { vision }
 }
 
@@ -207,6 +241,16 @@ mod tests {
         );
         assert_eq!(
             default_context_window("deepseek", "deepseek-v4-flash"),
+            Some(1_000_000)
+        );
+        // 现名（V4.1-Flash，2026-12-18 核实）：不含 "deepseek-v4" 子串，须单列；
+        // 窗口不分工厂商
+        assert_eq!(
+            default_context_window("deepseek", "deepseek-flash"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            default_context_window("custom", "DeepSeek-Flash"),
             Some(1_000_000)
         );
     }
@@ -316,6 +360,24 @@ mod tests {
         assert_eq!(default_max_output_tokens("", "some-custom-model"), None);
     }
 
+    /// DeepSeek Flash 系（现名 + 两个旧名）与 V4 Pro 同为保守 32K；真实上限 384K
+    /// 用户可在 agent.yaml 显式调高。
+    #[test]
+    fn output_deepseek_flash_family_32k() {
+        for model in [
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-vision-exp",
+            "deepseek-v4-pro",
+        ] {
+            assert_eq!(
+                default_max_output_tokens("deepseek", model),
+                Some(32_768),
+                "{model}"
+            );
+        }
+    }
+
     // --- 模态能力表（model_capabilities / effective_supports_vision）---
 
     #[test]
@@ -334,15 +396,30 @@ mod tests {
         assert!(model_capabilities("glm", "glm-5v-turbo").vision);
         assert!(model_capabilities("glm", "glm-4.5v").vision);
         assert!(model_capabilities("glm", "glm-4.1v-thinking").vision);
-        // DeepSeek API 视觉实验模型（2026-08-21 上线）
+        // DeepSeek：Flash 系 V4.1 起原生支持图片输入（2026-12-18 核实）——
+        // 官方新名、两个旧名在官方端点上都判支持
+        assert!(model_capabilities("deepseek", "deepseek-flash").vision);
+        assert!(model_capabilities("deepseek", "deepseek-v4-flash").vision);
         assert!(model_capabilities("deepseek", "deepseek-v4-flash-vision-exp").vision);
+    }
+
+    /// DeepSeek Flash 的「支持」只对官方厂商生效：同一个名字在第三方托管上可能还是
+    /// 纯文本的老版本（2026-12 之前官方端点上它也是），那里维持保守。
+    #[test]
+    fn vision_deepseek_flash_only_on_official_provider() {
+        for model in ["deepseek-flash", "DeepSeek-Flash", "deepseek-v4-flash"] {
+            assert!(model_capabilities("deepseek", model).vision, "{model}");
+            for p in ["", "custom", "openai", "siliconflow"] {
+                assert!(!model_capabilities(p, model).vision, "{p} / {model}");
+            }
+        }
     }
 
     #[test]
     fn vision_text_only_models_false() {
         // MiniMax-M2 不支持视觉（只有 M3 支持，M2 不匹配 minimax-m3）
         assert!(!model_capabilities("minimax", "MiniMax-M2").vision);
-        // deepseek-v4 chat 不含 -vl → 保守 false（避免误报导致图硬发给非视觉模型）
+        // DeepSeek V4 Pro：官方明示不支持图片输入
         assert!(!model_capabilities("deepseek", "deepseek-v4-pro").vision);
         // glm-5.2（coding）不含 4v → 保守 false
         assert!(!model_capabilities("glm", "glm-5.2").vision);
@@ -364,6 +441,7 @@ mod tests {
     fn effective_vision_auto_detects_when_agent_unspecified() {
         // agent supports_vision=0（未配置）但 MiniMax-M3 模型表支持 → 自动 true
         assert!(effective_supports_vision(0, "minimax", "MiniMax-M3"));
+        assert!(effective_supports_vision(0, "deepseek", "deepseek-flash"));
         // agent =0 且模型也不支持 → false
         assert!(!effective_supports_vision(0, "deepseek", "deepseek-v4-pro"));
         // agent =0 且未知模型 → false

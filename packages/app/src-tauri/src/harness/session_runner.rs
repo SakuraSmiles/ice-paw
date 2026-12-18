@@ -39,7 +39,6 @@ use crate::harness::chat_state::CancellationToken;
 use crate::harness::event_log::{self, EventCtx};
 use crate::harness::hooks::{has_actions, run_hooks};
 use crate::harness::mcp::{McpClient, McpRegistry, McpServerManager};
-use crate::harness::provider;
 use crate::harness::read_route::ReadRouteRegistry;
 use crate::harness::tool_executor::{build_tool_ctx, ToolAuthRegistry};
 use crate::infra::protocol::{ContentBlock, LlmProvider, TokenUsage};
@@ -265,12 +264,18 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
     // 最近 10 条工具消息名（loop_engine 动态工具打分用）
     let tool_call_history = repo::message::list_recent_tool_names(pool, &conv_id, 10).await?;
 
-    // 上下文窗口（agent 显式 → 模型表 → 128K 兜底）；max_input_tokens 由
+    // 上下文窗口（agent 显式 → 模型能力入口 → 128K 兜底）；max_input_tokens 由
     // TokenWindowStage（硬裁）+ MemoryStage（折叠）消费。
     let context_window = agent
         .context_window
         .map(|v| v as usize)
-        .or_else(|| provider::default_context_window(&agent.provider, &agent.model))
+        .or_else(|| {
+            crate::harness::capabilities::context_window(
+                &agent.provider,
+                &agent.model,
+                agent.model_profile_id.as_deref(),
+            )
+        })
         .unwrap_or(128_000);
 
     // --- Pipeline 拼装（Template → OsContext → SystemPrompt → History →
@@ -588,7 +593,13 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
             .context_window
             .filter(|v| *v > 0)
             .map(|v| v as usize)
-            .or_else(|| provider::default_context_window(&agent.provider, &agent.model))
+            .or_else(|| {
+                crate::harness::capabilities::context_window(
+                    &agent.provider,
+                    &agent.model,
+                    agent.model_profile_id.as_deref(),
+                )
+            })
             .unwrap_or(128_000);
         window.saturating_mul(3)
     });
@@ -611,6 +622,7 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
         agent.max_tokens,
         &agent.provider,
         &agent.model,
+        agent.model_profile_id.as_deref(),
     );
 
     // --- 工具组装：全局注册表快照（boot 时已启动全部 server） ---
@@ -879,10 +891,11 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
         tool_app: env.tool_app.clone(),
         pool: pool.clone(),
         provider: llm_provider,
-        eff_vision: crate::harness::provider::effective_supports_vision(
+        eff_vision: crate::harness::capabilities::effective_vision(
             agent.supports_vision,
             &agent.provider,
             &agent.model,
+            agent.model_profile_id.as_deref(),
         ),
         api_key,
         messages: assembled.messages,
@@ -1048,8 +1061,9 @@ pub(crate) struct StreamLoopInput {
     pub tool_app: Option<AppHandle>,
     pub pool: SqlitePool,
     pub provider: Arc<dyn LlmProvider>,
-    /// agent 有效视觉能力（2026-10-26 工具返图落库/LLM 分家）：run_agent_turn
-    /// 侧算好传入（spawn 内无 agent 行）——LoopConfig.eff_vision 的数据源。
+    /// **回合起点档位**的有效视觉能力（2026-10-26 工具返图落库/LLM 分家）：
+    /// run_agent_turn 侧算好传入（spawn 内无 agent 行）。进 `RuntimeModel`——
+    /// 它是档位属性，降级链换档后由 `loop::fallback::apply_model_tier` 按新档位更新。
     pub eff_vision: bool,
     pub api_key: String,
     pub messages: Vec<crate::infra::protocol::ChatMessage>,
@@ -1168,22 +1182,20 @@ pub(crate) fn spawn_stream_loop(input: StreamLoopInput) {
         let whitelist = crate::harness::authority::PathWhitelistConfig::default();
 
         // A6/S4: LoopConfig(不可变配置) + LoopContext(配置 + 可变运行时件 + 可变消息缓冲)
-        // B2-S1: 模型档位五字段单独成 RuntimeModel（降级链换档时可变），经 new 平铺进 LoopContext
+        // B2-S1: 模型档位单独成 RuntimeModel（降级链换档时可变），经 new 平铺进 LoopContext
         let runtime_model = crate::harness::loop_engine::RuntimeModel {
             provider,
             api_key,
             model: model_override,
             asst_model,
             max_tokens,
+            eff_vision,
         };
         let config = crate::harness::loop_engine::LoopConfig {
             conv_id: conv_id.clone(),
             asst_msg_id,
             user_msg_id,
             agent_id,
-            // 工具返图落库/LLM 分家（2026-10-26）：StreamLoopInput 传入（run_agent_turn
-            // 侧用 agent 行 + 模型表 OR 语义算好）
-            eff_vision,
             sender_agent_name: sender_name,
             sender_agent_id,
             project_id,

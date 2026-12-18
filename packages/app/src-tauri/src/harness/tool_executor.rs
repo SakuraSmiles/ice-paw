@@ -139,10 +139,12 @@ async fn invoke_tool(
     }
 }
 
-// 11 个参数均为单次工具轮次的独立输入（8/11 来自 loop context，3 个本轮局部），
-// 且仅 1 个调用点（loop_engine::stream_loop_inner）。彻底收敛需把 loop context 整体
-// 传入，属跨层耦合的架构决策，不在 clippy 清理范围；此处显式 allow + 注明。
+// 12 个参数均为单次工具轮次的独立输入（9/12 来自 loop context，3 个本轮局部），
+// 且仅 1 个生产调用点（loop_engine::stream_loop_inner）。彻底收敛需把 loop context
+// 整体传入，属跨层耦合的架构决策，不在 clippy 清理范围；此处显式 allow + 注明。
 // `ev` 为 session-events 的 turn 上下文（tool_execution 事件归属用，Phase 0）。
+// `eff_vision` 为**当前档位**的有效视觉能力（门② 用）：随降级链换档变化，只能由
+// 持有回合上下文的调用方给——此处自查 agent 行拿到的是主模型的判定，换档后是错的。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_tool_round(
     emitter: &dyn crate::harness::r#loop::emitter::LoopEmitter,
@@ -153,6 +155,7 @@ pub(crate) async fn execute_tool_round(
     whitelist: &PathWhitelistConfig,
     completed_calls: &[(String, String, String)],
     tool_ctx: &ToolContext,
+    eff_vision: bool,
     asst_msg_id: &str,
     ev: &crate::harness::event_log::EventCtx,
     cancel: &crate::harness::chat_state::CancellationToken,
@@ -528,7 +531,7 @@ pub(crate) async fn execute_tool_round(
                 // 展开在轮末落库前就能看到图；收集与下方 Image push 同步）
                 let mut emit_images: Vec<crate::infra::protocol::ToolResultImagePayload> =
                     Vec::new();
-                // 门②（事2）：工具回传图 → 按 agent「有效视觉能力」统一适配。
+                // 门②（事2）：工具回传图 → 按**当前档位**的「有效视觉能力」统一适配。
                 // 图源两路：工具原生 image_png + 文本内嵌 base64 提取图（2026-09-12
                 // UE5 实案扩充——外部 server 把截图 base64 塞在 JSON 文本里返回）。
                 // 有效视觉 → 编码 base64 Image 块注入（模型直读；Anthropic/GLM tool_result
@@ -541,28 +544,9 @@ pub(crate) async fn execute_tool_round(
                 }
                 tool_images.extend(extracted_images);
                 if !tool_images.is_empty() {
-                    let agent_opt = repo::agent::get_by_id(&tool_ctx.pool, &tool_ctx.agent_id)
-                        .await
-                        .map_err(|e| {
-                            tracing::warn!(
-                                target: "ice_paw.tool_image",
-                                err = %e,
-                                "取 agent 失败，按非视觉处理（代读/剥离）"
-                            );
-                            e
-                        })
-                        .ok();
-                    let eff_vision = agent_opt
-                        .as_ref()
-                        .map(|a| {
-                            crate::harness::provider::effective_supports_vision(
-                                a.supports_vision,
-                                &a.provider,
-                                &a.model,
-                            )
-                        })
-                        .unwrap_or(false);
-
+                    // 判定由调用方按当前档位给（降级链换到无视觉档位后随之变 false）。
+                    // 此前这里每次读 agent 行按主模型自查——换档后仍注入原图，请求被
+                    // 无视觉模型拒绝（2026-12-18 修复）。
                     if eff_vision {
                         for (bytes, media_type) in tool_images {
                             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);

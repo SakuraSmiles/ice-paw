@@ -178,6 +178,13 @@ pub(crate) async fn stream_with_retry(
         if let Some(inj) = &round_injected {
             send_messages.push(ChatMessage::from_text("system", inj.clone()));
         }
+        // 档位视觉闸（2026-12-18）：当前档位无视觉能力时，这次请求不得含 Image 块。
+        // 常规路径缓冲区已是干净视图（Pipeline / 阶段 G），这里兜的是换档——视觉
+        // 档位期间留在缓冲区的原图，按无视觉视图发出（用户消息用代读视图、其余剥
+        // 标记）。视觉档位不进此分支，零开销。
+        if !ctx.eff_vision {
+            super::vision_view::non_vision_view(ctx, &mut send_messages);
+        }
 
         let stream_result = ctx
             .provider
@@ -223,7 +230,7 @@ pub(crate) async fn stream_with_retry(
                         // 回探轮次的任何失败（首个请求即 429/网络断/鉴权错）：
                         // 不退避、不 emit、不计重试预算——直接还原回退目标继续本轮
                         if probe_live(ctx)
-                            && abort_probe(ctx, &mut retry_state, &e.to_string())
+                            && abort_probe(ctx, &mut retry_state, &e.to_string()).await
                         {
                             last_error_text.clear();
                             last_retry_reason.clear();
@@ -278,7 +285,9 @@ pub(crate) async fn stream_with_retry(
             }
             Err(e) => {
                 // 回探轮次失败：同 consume_stream 臂——还原回退目标，不消耗预算
-                if probe_live(ctx) && abort_probe(ctx, &mut retry_state, &e.to_string()) {
+                if probe_live(ctx)
+                    && abort_probe(ctx, &mut retry_state, &e.to_string()).await
+                {
                     last_error_text.clear();
                     last_retry_reason.clear();
                     continue;

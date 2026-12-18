@@ -96,6 +96,8 @@ impl FallbackResolver for FakeResolver {
             api_key: "test-only".into(),
             model: "fake".into(),
             max_tokens: cap,
+            // Router 决策是纯文本调用，不涉及图片
+            eff_vision: false,
         })
     }
 }
