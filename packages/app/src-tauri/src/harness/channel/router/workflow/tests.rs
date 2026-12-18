@@ -72,6 +72,43 @@ fn automatic_advance_stops_on_stage_cost_or_unknown_usage() {
 }
 
 #[test]
+fn dispatched_tasks_carry_report_note_after_evidence() {
+    let empty = dispatch_text("next task", &[]);
+    assert!(empty.starts_with("next task"));
+    assert!(empty.contains("直接呈现给用户验收"), "{empty}");
+    let out = dispatch_text("next task", &[result("a", "stop", true)]);
+    let evidence = out.find("结果资料").expect("资料段在场");
+    let note = out.find("直接呈现给用户验收").expect("汇报说明在场");
+    assert!(evidence < note, "汇报说明位于资料之后（末位强调）: {out}");
+}
+
+#[test]
+fn completion_note_names_latest_failures_without_fabricating_green() {
+    let all_green = Progress {
+        completed: vec![result("a", "stop", true)],
+        ..Default::default()
+    };
+    assert!(failed_children_note(&all_green.completed).is_empty());
+    let progress = Progress {
+        completed: vec![
+            result("a", "stop", true),
+            result("b", "error", false),
+            result("b", "stop", true),
+            result("c", "abort", false),
+        ],
+        ..Default::default()
+    };
+    let note = failed_children_note(&progress.completed);
+    assert!(note.contains("Agent（abort）"), "{note}");
+    assert!(
+        !note.contains("（error）"),
+        "被后续成功覆盖的旧失败留作证据、不进名单：{note}"
+    );
+    assert!(note.contains("未成功"));
+    assert!(note.contains("@ 指定成员"));
+}
+
+#[test]
 fn later_stage_receives_actual_prior_outputs_and_failure_state_as_data() {
     let task = with_evidence("next task", &[result("a", "error", false)]);
     assert!(task.starts_with("next task"));

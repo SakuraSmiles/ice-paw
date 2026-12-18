@@ -45,6 +45,26 @@ async fn verify_profile(connection: &mut SqliteConnection, profile_id: &str) -> 
     Ok(())
 }
 
+/// 自动回退（agent / member 两级）跳过的坏档：重试不会自愈的确定性配置故障。
+///
+/// 仅作用于「系统替用户挑」的两级——项目与全局显式配置是用户亲手选的，坏了也
+/// 如实报错（静默换成别的模型 = 用户以为在用 A 实际在用 B）。瞬时档
+/// （rate_limited / network）不跳：偶发抖动不该让默认模型漂移；NULL（从未调用）
+/// 与 unknown 不跳：没有证据说它坏。
+const UNHEALTHY_FOR_AUTO_FALLBACK: &[&str] = &["auth", "quota", "model_not_found"];
+
+/// 自动回退两级的健康谓词 SQL（单一真相源 = [`UNHEALTHY_FOR_AUTO_FALLBACK`]；
+/// sqlx 无法把切片 bind 进 `NOT IN (...)`，故在 Rust 侧拼接——值全部来自本模块常量，
+/// 不含任何用户输入）。
+fn auto_fallback_health_sql() -> String {
+    let excluded = UNHEALTHY_FOR_AUTO_FALLBACK
+        .iter()
+        .map(|slug| format!("'{slug}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("(m.last_health IS NULL OR m.last_health NOT IN ({excluded}))")
+}
+
 pub(crate) async fn resolve_on(
     connection: &mut SqliteConnection,
     project_id: &str,
@@ -76,20 +96,30 @@ pub(crate) async fn resolve_on(
         verify_profile(connection, id).await?;
         (Some(id.clone()), "global")
     } else {
+        let healthy = auto_fallback_health_sql();
         let preferred: Option<String> = if let Some(agent_id) = preferred_agent_id {
-            sqlx::query_scalar("SELECT a.model_profile_id FROM agents a JOIN model_profiles m ON m.id = a.model_profile_id WHERE a.id = ? AND a.agent_kind = 'standard'")
-                .bind(agent_id).fetch_optional(&mut *connection).await?
+            sqlx::query_scalar(&format!(
+                "SELECT a.model_profile_id FROM agents a JOIN model_profiles m ON m.id = a.model_profile_id \
+                 WHERE a.id = ? AND a.agent_kind = 'standard' AND {healthy}"
+            ))
+            .bind(agent_id)
+            .fetch_optional(&mut *connection)
+            .await?
         } else {
             None
         };
         if preferred.is_some() {
             (preferred, "agent")
         } else {
-            let member: Option<String> = sqlx::query_scalar(
+            let member: Option<String> = sqlx::query_scalar(&format!(
                 "SELECT a.model_profile_id FROM project_agents p JOIN agents a ON a.id = p.agent_id \
                  JOIN model_profiles m ON m.id = a.model_profile_id \
-                 WHERE p.project_id = ? AND a.agent_kind = 'standard' ORDER BY p.joined_at, a.id LIMIT 1",
-            ).bind(project_id).fetch_optional(&mut *connection).await?;
+                 WHERE p.project_id = ? AND a.agent_kind = 'standard' AND {healthy} \
+                 ORDER BY p.joined_at, a.id LIMIT 1"
+            ))
+            .bind(project_id)
+            .fetch_optional(&mut *connection)
+            .await?;
             let source = if member.is_some() { "member" } else { "none" };
             (member, source)
         }

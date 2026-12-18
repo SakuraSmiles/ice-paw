@@ -105,7 +105,7 @@ async fn complete_records_reproducible_model_snapshots_and_validated_status_with
 }
 
 #[test]
-fn failed_child_cannot_be_completed_or_replaced_and_only_allowed_original_can_continue() {
+fn failed_child_forbids_replacement_but_complete_may_declare_coverage() {
     let failed = [result(false)];
     let allowed = [ContinuableTarget {
         child_conversation_id: "child".into(),
@@ -117,7 +117,6 @@ fn failed_child_cannot_be_completed_or_replaced_and_only_allowed_original_can_co
     }];
     let request = input(&failed, &allowed);
     for output in [
-        r#"{"action":"complete","reason":"假称成功"}"#,
         r#"{"action":"assign","reason":"自动换人","assignments":[{"agent_id":"b","task":"重做"}]}"#,
         r#"{"action":"continue","reason":"替代任务","child_conversation_id":"other","task":"重做"}"#,
         r#"{"action":"spawn","reason":"新worker"}"#,
@@ -127,6 +126,15 @@ fn failed_child_cannot_be_completed_or_replaced_and_only_allowed_original_can_co
             "{output}"
         );
     }
+    // 失败子任务不再硬否决 complete：是否已被补齐归复核器判断，依据写进 reason；
+    // 频道结论由 workflow::failed_children_note 点名失败者，不冒充全绿。
+    let covered = parse_review(
+        r#"{"action":"complete","reason":"失败子任务的内容已由其余结果补齐"}"#,
+        &request,
+        &candidates,
+    )
+    .unwrap();
+    assert!(matches!(covered.0, ReviewAction::Complete { .. }));
     let continued = parse_review(r#"{"action":"continue","reason":"补充检查","child_conversation_id":"child","task":"继续原检查"}"#, &request, &candidates).unwrap();
     assert!(matches!(continued.0, ReviewAction::Continue { .. }));
     let blocked = parse_review(

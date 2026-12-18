@@ -228,16 +228,28 @@ pub(crate) async fn resolve_dispatchable(
 ///
 /// 同时携带 id 与 name：agent_id 参数收两者任一（见 [`resolve_target`]），
 /// 清单里明示对应关系，避免 LLM 拿 name 当 id 猜。
-pub(crate) fn build_dispatch_hint(agents: &[DispatchableAgent]) -> String {
+///
+/// 2026-11-14 G1（提示词封装审计）：项目内会话教「未指名 start_delegate →
+/// 项目 Router」通道——多步/多成员大任务上收 Router（M6）；散落会话保持指名
+/// 直通语义（无 Router 可用，不得误导模型省略 agent_id）。
+pub(crate) fn build_dispatch_hint(agents: &[DispatchableAgent], in_project: bool) -> String {
     let lines: Vec<String> = agents
         .iter()
         .map(|a| format!("- {}（agent_id: {}）", a.name, a.id))
         .collect();
+    let guidance = if in_project {
+        "注意：task 文本必须自包含（这是专家看到的全部输入）；接收方不能再委派他人。\
+         单步子任务用 delegate_to_agent 在本轮内等待结果；多步骤或多成员协作的大任务，\
+         用 start_delegate 并省略 agent_id——任务会交给项目 Router 统一分派与推进，\
+         完成后结果自动回到本会话，无需轮询等待。"
+    } else {
+        "注意：task 文本必须自包含（这是专家看到的全部输入）；接收方不能再委派他人，\
+         需要多方意见时由你分别委派。不需要本轮等待结果时，可用 start_delegate \
+         异步委派（指定 agent_id，完成后结果自动回到本会话）。"
+    };
     format!(
         "你可以通过 delegate_to_agent 工具把子任务委派给以下 agent（专家会用它自己的模型、\
-         系统提示词和工具完整执行任务并回传结果）：\n{}\n\
-         注意：task 文本必须自包含（这是专家看到的全部输入）；接收方不能再委派他人，\
-         需要多方意见时由你分别委派。",
+         系统提示词和工具完整执行任务并回传结果）：\n{}\n{guidance}",
         lines.join("\n")
     )
 }
@@ -720,13 +732,35 @@ mod tests {
     #[test]
     fn dispatch_hint_lists_id_and_name() {
         let list = vec![agent("a1", "翻译"), agent("a2", "写作")];
-        let hint = build_dispatch_hint(&list);
+        let hint = build_dispatch_hint(&list, false);
         assert!(
             hint.contains("翻译（agent_id: a1）"),
             "清单须同时含 name 与 id: {hint}"
         );
         assert!(hint.contains("delegate_to_agent"));
         assert!(hint.contains("自包含"), "须提示 task 自包含");
+    }
+
+    /// G1（提示词封装审计 2026-11-14）：项目内会话教未指名 Router 通道；
+    /// 散落会话无 Router 可用，不得出现「省略 agent_id」误导。
+    #[test]
+    fn dispatch_hint_project_variant_teaches_router_path() {
+        let list = vec![agent("a1", "翻译")];
+        let hint = build_dispatch_hint(&list, true);
+        assert!(
+            hint.contains("start_delegate") && hint.contains("Router"),
+            "项目会话须教未指名 Router 通道: {hint}"
+        );
+        assert!(
+            !hint.contains("分别委派"),
+            "多成员协作已上收 Router，不再教分别委派: {hint}"
+        );
+        let scattered = build_dispatch_hint(&list, false);
+        assert!(scattered.contains("分别委派"), "散落保持指名直通语义");
+        assert!(
+            !scattered.contains("省略 agent_id"),
+            "散落无 Router 通道，不得误导省略: {scattered}"
+        );
     }
 
     #[test]

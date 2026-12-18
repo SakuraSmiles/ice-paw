@@ -346,8 +346,12 @@ pub(crate) async fn run_agent_turn_with_tool_grants(
         .await
         {
             Ok(list) if !list.is_empty() => {
-                pipeline_ctx.delegation_hint =
-                    Some(crate::harness::mcp::delegate::build_dispatch_hint(&list));
+                pipeline_ctx.delegation_hint = Some(
+                    crate::harness::mcp::delegate::build_dispatch_hint(
+                        &list,
+                        conv.project_id.is_some(),
+                    ),
+                );
             }
             Ok(_) => {}
             Err(e) => tracing::warn!(
